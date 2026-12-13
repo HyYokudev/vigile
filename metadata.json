@@ -1,0 +1,6 @@
+{
+  "name": "NeuroPulse Care",
+  "description": "Real-time clinical caregiver monitoring dashboard for detecting pain and discomfort in non-verbal patients using live camera, microphone, and edge telemetry.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
