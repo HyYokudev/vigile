@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Vigile Care</string>
+    <string name="title_activity_main">Vigile Care</string>
+    <string name="package_name">com.neuropulse.vigile</string>
+    <string name="custom_url_scheme">com.neuropulse.vigile</string>
+</resources>

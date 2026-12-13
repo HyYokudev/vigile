@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Vigile Care — Desktop API & Server Settings</title>
+    <style>
+      :root {
+        color-scheme: light;
+        font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #f8f9fc;
+        color: #111827;
+        padding: 20px;
+      }
+      .card {
+        background: #ffffff;
+        border: 1px solid #e5e8ef;
+        border-radius: 16px;
+        padding: 20px;
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+      }
+      h1 {
+        margin: 0 0 6px;
+        font-size: 18px;
+        font-weight: 700;
+        color: #0f172a;
+      }
+      p.sub {
+        margin: 0 0 16px;
+        font-size: 12.5px;
+        color: #64748b;
+        line-height: 1.45;
+      }
+      .status-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+        margin-bottom: 16px;
+      }
+      .pill {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 8px 10px;
+        border-radius: 10px;
+        border: 1px solid #e2e8f0;
+        background: #f8fafc;
+        font-size: 12px;
+      }
+      .badge {
+        font-family: ui-monospace, Consolas, monospace;
+        font-size: 11px;
+        font-weight: 600;
+        padding: 2px 7px;
+        border-radius: 999px;
+      }
+      .ok {
+        background: #ecfdf5;
+        color: #047857;
+        border: 1px solid #a7f3d0;
+      }
+      .missing {
+        background: #fffbeb;
+        color: #b45309;
+        border: 1px solid #fde68a;
+      }
+      label {
+        display: block;
+        font-size: 12px;
+        font-weight: 600;
+        color: #334155;
+        margin: 12px 0 5px;
+      }
+      input[type='password'],
+      input[type='text'] {
+        width: 100%;
+        padding: 9px 11px;
+        border-radius: 10px;
+        border: 1px solid #cbd5e1;
+        font-family: ui-monospace, Consolas, monospace;
+        font-size: 12.5px;
+        outline: none;
+        background: #ffffff;
+      }
+      input:focus {
+        border-color: #4f46e5;
+        box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.12);
+      }
+      .hint {
+        margin-top: 4px;
+        font-size: 11px;
+        color: #64748b;
+      }
+      .path-box {
+        margin-top: 14px;
+        padding: 9px 11px;
+        background: #f1f5f9;
+        border-radius: 10px;
+        font-family: ui-monospace, Consolas, monospace;
+        font-size: 11px;
+        color: #334155;
+        word-break: break-all;
+      }
+      .actions {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 10px;
+        margin-top: 18px;
+      }
+      .right-actions {
+        display: flex;
+        gap: 8px;
+      }
+      button {
+        border: 1px solid #cbd5e1;
+        background: #ffffff;
+        color: #1e293b;
+        border-radius: 10px;
+        padding: 9px 14px;
+        font-size: 12.5px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button:hover {
+        background: #f8fafc;
+      }
+      button.primary {
+        background: #4f46e5;
+        border-color: #4f46e5;
+        color: #ffffff;
+      }
+      button.primary:hover {
+        background: #4338ca;
+      }
+      #feedback {
+        margin-top: 12px;
+        font-size: 12px;
+        font-weight: 600;
+        min-height: 18px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h1>Desktop Runtime &amp; API Configuration</h1>
+      <p class="sub">
+        Keys are saved locally in your Windows user profile <code>.env</code> file. Leave any field blank to keep its existing value.
+      </p>
+
+      <div class="status-grid">
+        <div class="pill">
+          <span>Gemini Clinical AI</span>
+          <span id="status-gemini" class="badge missing">Checking...</span>
+        </div>
+        <div class="pill">
+          <span>ElevenLabs Voice</span>
+          <span id="status-eleven" class="badge missing">Checking...</span>
+        </div>
+        <div class="pill">
+          <span>Adaption AI Triage</span>
+          <span id="status-adaption" class="badge missing">Local Rules</span>
+        </div>
+        <div class="pill">
+          <span>Pairing Token Override</span>
+          <span id="status-token" class="badge missing">Auto</span>
+        </div>
+        <div class="pill">
+          <span>Bundled FFmpeg</span>
+          <span id="status-ffmpeg" class="badge missing">Checking...</span>
+        </div>
+      </div>
+
+      <form id="secrets-form">
+        <label for="geminiKey">GEMINI_API_KEY</label>
+        <input id="geminiKey" type="password" autocomplete="off" placeholder="AIza... (leave blank to preserve existing)" />
+
+        <label for="elevenKey">ELEVENLABS_API_KEY (optional)</label>
+        <input id="elevenKey" type="password" autocomplete="off" placeholder="sk_... (optional; falls back to Web Speech)" />
+
+        <label for="elevenVoice">ELEVENLABS_VOICE_ID (optional)</label>
+        <input id="elevenVoice" type="text" autocomplete="off" placeholder="21m00Tcm4TlvDq8ikWAM" />
+
+        <label for="adaptionKey">ADAPTION_API_KEY (optional)</label>
+        <input id="adaptionKey" type="password" autocomplete="off" placeholder="Adaption Labs API key (optional)" />
+
+        <label for="adaptionModel">ADAPTION_MODEL_ID (optional)</label>
+        <input id="adaptionModel" type="text" autocomplete="off" placeholder="Model ID from train_adaption.py (optional)" />
+
+        <label for="pairToken">VIGILE_PAIR_TOKEN (optional fixed pairing code)</label>
+        <input id="pairToken" type="text" autocomplete="off" placeholder="Leave blank to use auto-generated token" />
+
+        <div class="path-box" id="envPathBox">Loading path...</div>
+        <div class="hint" id="serverUrlHint"></div>
+
+        <div id="feedback"></div>
+
+        <div class="actions">
+          <button type="button" id="openFolderBtn">Open Data Folder</button>
+          <div class="right-actions">
+            <button type="button" id="closeBtn">Close</button>
+            <button type="submit" class="primary" id="saveBtn">Save &amp; Restart Server</button>
+          </div>
+        </div>
+      </form>
+    </div>
+
+    <script>
+      async function refreshStatus() {
+        const api = window.vigileDesktop;
+        if (!api) return;
+        const [status, info] = await Promise.all([api.getSecretsStatus(), api.getAppInfo()]);
+
+        const setBadge = (id, ok, yesText = 'Configured', noText = 'Not Set') => {
+          const el = document.getElementById(id);
+          el.textContent = ok ? yesText : noText;
+          el.className = 'badge ' + (ok ? 'ok' : 'missing');
+        };
+
+        setBadge('status-gemini', status.geminiConfigured);
+        setBadge('status-eleven', status.elevenLabsConfigured, 'Configured', 'Fallback');
+        setBadge('status-adaption', status.adaptionConfigured, 'Configured', 'Local Rules');
+        setBadge('status-token', status.pairTokenConfigured, 'Custom', 'Auto');
+        setBadge('status-ffmpeg', info.ffmpegAvailable, 'Bundled', 'PATH');
+
+        document.getElementById('envPathBox').textContent = 'Config file: ' + status.envPath;
+        document.getElementById('serverUrlHint').textContent =
+          'Local server: ' + (info.serverUrl || 'http://127.0.0.1:3000');
+      }
+
+      document.getElementById('openFolderBtn').addEventListener('click', () => {
+        window.vigileDesktop?.openDataFolder();
+      });
+
+      document.getElementById('closeBtn').addEventListener('click', () => {
+        window.vigileDesktop?.closeSettingsWindow();
+      });
+
+      document.getElementById('secrets-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const feedback = document.getElementById('feedback');
+        const saveBtn = document.getElementById('saveBtn');
+        saveBtn.disabled = true;
+        feedback.style.color = '#4f46e5';
+        feedback.textContent = 'Saving configuration and restarting local server...';
+
+        try {
+          const payload = {};
+          const geminiVal = document.getElementById('geminiKey').value.trim();
+          const elevenVal = document.getElementById('elevenKey').value.trim();
+          const voiceVal = document.getElementById('elevenVoice').value.trim();
+          const adaptionKeyVal = document.getElementById('adaptionKey').value.trim();
+          const adaptionModelVal = document.getElementById('adaptionModel').value.trim();
+          const tokenVal = document.getElementById('pairToken').value.trim();
+
+          if (geminiVal) payload.GEMINI_API_KEY = geminiVal;
+          if (elevenVal) payload.ELEVENLABS_API_KEY = elevenVal;
+          if (voiceVal) payload.ELEVENLABS_VOICE_ID = voiceVal;
+          if (adaptionKeyVal) payload.ADAPTION_API_KEY = adaptionKeyVal;
+          if (adaptionModelVal) payload.ADAPTION_MODEL_ID = adaptionModelVal;
+          if (tokenVal) payload.VIGILE_PAIR_TOKEN = tokenVal;
+
+          await window.vigileDesktop.saveSecrets(payload);
+          await refreshStatus();
+          document.getElementById('geminiKey').value = '';
+          document.getElementById('elevenKey').value = '';
+          document.getElementById('adaptionKey').value = '';
+          feedback.style.color = '#047857';
+          feedback.textContent = 'Saved and restarted server successfully.';
+        } catch (err) {
+          feedback.style.color = '#b91c1c';
+          feedback.textContent = err?.message || 'Failed to save configuration.';
+        } finally {
+          saveBtn.disabled = false;
+        }
+      });
+
+      refreshStatus();
+    </script>
+  </body>
+</html>

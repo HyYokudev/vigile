@@ -4,22 +4,43 @@ import {
   CameraOff,
   Eye,
   EyeOff,
+  Loader2,
   Mic,
   MicOff,
+  Monitor,
   RefreshCw,
+  Video,
   AlertCircle,
 } from 'lucide-react';
 import { classifyAudioPitch, CLINICAL_THRESHOLDS } from '../services/triageService';
 import type { LiveSensorsState } from '../hooks/useLiveSensors';
-import type { EdgeSignalPayload, TriageTier } from '../types/telemetry';
+import type { EdgeSignalPayload, FeedSourceInfo, FeedSourceKind, TriageTier } from '../types/telemetry';
 
 interface AdaptiveSensorGridProps {
   signal: EdgeSignalPayload;
   discomfortIndex: number;
   tier: TriageTier;
+  classifierSource?: 'local-rules-v1' | 'adaption-api';
   lastUpdatedLabel: string;
   sensors: LiveSensorsState;
+  feedSourceMode: 'local' | 'remote';
+  activeFeed: FeedSourceInfo | null;
+  remoteFrameDataUrl: string | null;
+  remoteMotionBands: number[];
+  remoteWaveform: number[];
+  remoteMicRms: number;
+  onOpenFeedModal: (tab?: 'cctv' | 'connect' | 'server') => void;
+  onSwitchToLocal: () => void;
 }
+
+const SOURCE_KIND_BADGE: Record<FeedSourceKind, string> = {
+  'local-sensors': 'LOCAL CAM',
+  'remote-mobile': 'MOBILE CAM',
+  'cctv-rtsp': 'CCTV RTSP',
+  'cctv-http': 'CCTV HTTP',
+  'cctv-hls': 'CCTV HLS',
+  'edge-stream': 'EDGE STREAM',
+};
 
 function getScoreTone(value: number, warnAt: number, highAt: number, critAt?: number) {
   if (critAt !== undefined && value > critAt) {
@@ -67,25 +88,41 @@ export function AdaptiveSensorGrid({
   signal,
   discomfortIndex,
   tier,
+  classifierSource = 'local-rules-v1',
   lastUpdatedLabel,
   sensors,
+  feedSourceMode,
+  activeFeed,
+  remoteFrameDataUrl,
+  remoteMotionBands,
+  remoteWaveform,
+  remoteMicRms,
+  onOpenFeedModal,
+  onSwitchToLocal,
 }: AdaptiveSensorGridProps) {
   const videoPreviewRef = useRef<HTMLVideoElement | null>(null);
   const waveformCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const isRemote = feedSourceMode === 'remote';
+  const hasRemoteMotion = isRemote && Boolean(activeFeed?.lastTelemetryAt || remoteFrameDataUrl);
+  const hasRemoteAudio = isRemote && Boolean(activeFeed?.hasAudio && remoteMicRms > 0.001);
+  const displayedBands = isRemote ? remoteMotionBands : sensors.motionBands;
+  const displayedWaveform = isRemote ? remoteWaveform : sensors.waveform;
+  const displayedMicRms = isRemote ? remoteMicRms : sensors.micRms;
 
   // Attach live camera MediaStream to the visible video preview
   useEffect(() => {
     const el = videoPreviewRef.current;
     if (!el) return;
-    if (sensors.videoStream) {
+    if (!isRemote && sensors.videoStream) {
       el.srcObject = sensors.videoStream;
       void el.play().catch(() => {});
     } else {
       el.srcObject = null;
     }
-  }, [sensors.videoStream]);
+  }, [sensors.videoStream, isRemote]);
 
-  // Draw crisp live microphone oscilloscope waveform
+  // Draw crisp live microphone oscilloscope waveform (supports both local mic & remote audio stream)
   useEffect(() => {
     const canvas = waveformCanvasRef.current;
     if (!canvas) return;
@@ -108,7 +145,7 @@ export function AdaptiveSensorGrid({
     ctx.lineTo(w, h * 0.75);
     ctx.stroke();
 
-    const samples = sensors.waveform;
+    const samples = displayedWaveform;
     const pitchInfo = classifyAudioPitch(signal.audio_pitch_hz);
     const strokeGradient = ctx.createLinearGradient(0, 0, w, 0);
     if (pitchInfo.level === 'ACUTE') {
@@ -132,11 +169,11 @@ export function AdaptiveSensorGrid({
     ctx.lineCap = 'round';
     ctx.beginPath();
 
+    const useLiveWave = (!isRemote && sensors.micActive) || hasRemoteAudio;
     const len = samples.length;
     for (let i = 0; i < len; i++) {
       const x = (i / Math.max(1, len - 1)) * w;
-      // When mic is inactive, render a calm subtle acoustic ribbon reflecting current signal pitch
-      const amp = sensors.micActive
+      const amp = useLiveWave
         ? Math.max(-0.9, Math.min(0.9, samples[i] * 3.8))
         : Math.sin((i / len) * Math.PI * (2 + signal.audio_pitch_hz / 95)) *
           Math.min(0.55, 0.06 + (signal.audio_pitch_hz / 550) * 0.48) *
@@ -146,7 +183,7 @@ export function AdaptiveSensorGrid({
       else ctx.lineTo(x, y);
     }
     ctx.stroke();
-  }, [sensors.waveform, sensors.micActive, signal.audio_pitch_hz]);
+  }, [displayedWaveform, isRemote, sensors.micActive, hasRemoteAudio, signal.audio_pitch_hz]);
 
   const faceTone = getScoreTone(
     signal.grimace_score,
@@ -190,6 +227,9 @@ export function AdaptiveSensorGrid({
           : 'text-emerald-600';
 
   const durationPct = Math.min(100, Math.round((signal.duration_sec / 20) * 100));
+  const remoteSourceBadge = activeFeed
+    ? SOURCE_KIND_BADGE[activeFeed.kind] || 'REMOTE FEED'
+    : 'REMOTE FEED';
 
   return (
     <section aria-labelledby="adaptive-telemetry-heading" className="space-y-4">
@@ -205,10 +245,25 @@ export function AdaptiveSensorGrid({
               Telemetry
             </span>
           </h2>
-          <p className="mt-0.5 text-sm text-slate-500">
-            On-device facial, kinetic, and vocal analysis · Last frame{' '}
-            <span className="font-mono text-xs tabular-nums text-slate-700">
-              {lastUpdatedLabel}
+          <p className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-slate-500">
+            <span>
+              {isRemote
+                ? `Remote camera & acoustic analysis (${activeFeed?.name || 'External stream'})`
+                : 'On-device facial, kinetic, and vocal analysis'}{' '}
+              · Last frame{' '}
+              <span className="font-mono text-xs tabular-nums text-slate-700">
+                {lastUpdatedLabel}
+              </span>
+            </span>
+            <span
+              data-testid="classifier-source-badge"
+              className={`inline-flex items-center rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                classifierSource === 'adaption-api'
+                  ? 'border-indigo-200 bg-indigo-50 text-indigo-700'
+                  : 'border-slate-200 bg-[#FAFBFD] text-slate-600'
+              }`}
+            >
+              {classifierSource === 'adaption-api' ? 'Classifier: Adaption AI' : 'Classifier: Local Rules v1'}
             </span>
           </p>
         </div>
@@ -225,14 +280,62 @@ export function AdaptiveSensorGrid({
         </div>
       </div>
 
-      {/* 3-Column Luminous Porcelain Cards (Reference-Inspired Airy Modularity) */}
+      {/* 3-Column Luminous Porcelain Cards */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
-        {/* CARD 1: FACIAL EXPRESSION + REAL CAMERA FEED */}
+        {/* CARD 1: FACIAL EXPRESSION + LOCAL OR REMOTE CAMERA FEED */}
         <article className="flex flex-col justify-between rounded-2xl border border-[#E5E8EF] bg-white p-5">
           <div>
             {/* Visual Camera Stage */}
             <div className="relative flex h-44 w-full items-center justify-center overflow-hidden rounded-xl border border-[#ECEFF5] bg-[#F7F8FC]">
-              {sensors.cameraActive ? (
+              {isRemote ? (
+                <>
+                  {remoteFrameDataUrl ? (
+                    <img
+                      src={remoteFrameDataUrl}
+                      alt={activeFeed?.name ? `Live feed from ${activeFeed.name}` : 'Remote patient camera feed'}
+                      className={`h-full w-full object-cover transition-all ${
+                        sensors.privacyBlur ? 'scale-105 blur-md' : ''
+                      }`}
+                    />
+                  ) : (
+                    <div className="flex flex-col items-center justify-center px-4 text-center">
+                      <Loader2 className="h-6 w-6 animate-spin text-indigo-500" aria-hidden="true" />
+                      <span className="mt-2 text-xs font-medium text-slate-600">
+                        {activeFeed?.error
+                          ? activeFeed.error
+                          : `Waiting for ${activeFeed?.name || 'remote'} video frames...`}
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Clinical Facial ROI Tracking Frame */}
+                  <div
+                    className="pointer-events-none absolute inset-0 flex items-center justify-center"
+                    aria-hidden="true"
+                  >
+                    <div className="h-[62%] w-[46%] rounded-lg border border-indigo-400/80 shadow-[0_0_0_1px_rgba(255,255,255,0.45)]" />
+                  </div>
+
+                  <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5">
+                    <span className="rounded-md bg-indigo-700/90 px-2 py-0.5 font-mono text-[10px] font-semibold text-white backdrop-blur-xs">
+                      {remoteSourceBadge} · {activeFeed?.bedId || 'REMOTE'}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={sensors.togglePrivacyBlur}
+                    aria-label={sensors.privacyBlur ? 'Disable privacy blur' : 'Enable privacy blur'}
+                    className="absolute top-2 right-2 inline-flex h-8 w-8 items-center justify-center rounded-lg bg-white/90 text-slate-700 shadow-xs transition-colors hover:bg-white"
+                  >
+                    {sensors.privacyBlur ? (
+                      <EyeOff className="h-4 w-4" aria-hidden="true" />
+                    ) : (
+                      <Eye className="h-4 w-4" aria-hidden="true" />
+                    )}
+                  </button>
+                </>
+              ) : sensors.cameraActive ? (
                 <>
                   <video
                     ref={videoPreviewRef}
@@ -308,7 +411,7 @@ export function AdaptiveSensorGrid({
                     />
                   </svg>
                   <span className="mt-1 text-xs font-medium text-slate-500">
-                    Camera standby · Private local processing
+                    Camera standby · Private local or remote CV
                   </span>
                 </div>
               )}
@@ -319,47 +422,75 @@ export function AdaptiveSensorGrid({
               <div>
                 <h3 className="text-base font-semibold text-slate-900">Facial Expression</h3>
                 <p className="mt-0.5 text-xs text-slate-500">
-                  Tracks brow furrow &amp; grimace tension locally
+                  {isRemote
+                    ? `Viewing ${activeFeed?.name || 'remote camera feed'}`
+                    : 'Tracks brow furrow & grimace tension locally'}
                 </p>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
-                {sensors.cameraActive && (
-                  <button
-                    type="button"
-                    onClick={sensors.calibrateNeutralFace}
-                    title="Capture calm baseline face"
-                    aria-label="Calibrate neutral face"
-                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 transition-colors hover:border-indigo-300 hover:text-indigo-700"
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
+                {isRemote ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => onOpenFeedModal('cctv')}
+                      className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 whitespace-nowrap"
+                    >
+                      <Video className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Switch Feed</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onSwitchToLocal}
+                      title="Return to local browser camera"
+                      aria-label="Return to local camera"
+                      className="inline-flex h-[34px] w-8 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 hover:border-indigo-300 hover:text-indigo-700"
+                    >
+                      <Monitor className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    {sensors.cameraActive && (
+                      <button
+                        type="button"
+                        onClick={sensors.calibrateNeutralFace}
+                        title="Capture calm baseline face"
+                        aria-label="Calibrate neutral face"
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 transition-colors hover:border-indigo-300 hover:text-indigo-700"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        sensors.cameraActive ? sensors.stopCamera() : void sensors.startCamera()
+                      }
+                      disabled={sensors.cameraStarting}
+                      className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                        sensors.cameraActive
+                          ? 'border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
+                          : 'border-slate-200 bg-white text-slate-700 hover:border-indigo-300 hover:text-indigo-700'
+                      }`}
+                    >
+                      {sensors.cameraActive ? (
+                        <>
+                          <CameraOff className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Stop</span>
+                        </>
+                      ) : (
+                        <>
+                          <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>{sensors.cameraStarting ? 'Starting...' : 'Enable Camera'}</span>
+                        </>
+                      )}
+                    </button>
+                  </>
                 )}
-                <button
-                  type="button"
-                  onClick={() => (sensors.cameraActive ? sensors.stopCamera() : void sensors.startCamera())}
-                  disabled={sensors.cameraStarting}
-                  className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-                    sensors.cameraActive
-                      ? 'border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
-                      : 'border-slate-200 bg-white text-slate-700 hover:border-indigo-300 hover:text-indigo-700'
-                  }`}
-                >
-                  {sensors.cameraActive ? (
-                    <>
-                      <CameraOff className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Stop</span>
-                    </>
-                  ) : (
-                    <>
-                      <Camera className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>{sensors.cameraStarting ? 'Starting...' : 'Enable Camera'}</span>
-                    </>
-                  )}
-                </button>
               </div>
             </div>
 
-            {sensors.cameraError && (
+            {!isRemote && sensors.cameraError && (
               <div
                 role="alert"
                 className="mt-2.5 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800"
@@ -434,7 +565,7 @@ export function AdaptiveSensorGrid({
                   OPTICAL MOTION SPECTRUM
                 </span>
                 <span className="font-mono text-slate-600 tabular-nums">
-                  {sensors.cameraActive ? 'LIVE FLUX' : 'TELEMETRY'}
+                  {isRemote ? 'REMOTE FLUX' : sensors.cameraActive ? 'LIVE FLUX' : 'TELEMETRY'}
                 </span>
               </div>
 
@@ -443,8 +574,9 @@ export function AdaptiveSensorGrid({
                 className="flex h-20 items-end justify-between gap-1.5 px-1"
                 aria-hidden="true"
               >
-                {sensors.motionBands.map((band, idx) => {
-                  const displayVal = sensors.cameraActive
+                {displayedBands.map((band, idx) => {
+                  const useRealBands = (!isRemote && sensors.cameraActive) || hasRemoteMotion;
+                  const displayVal = useRealBands
                     ? Math.max(0.08, band)
                     : Math.max(
                         0.08,
@@ -570,19 +702,27 @@ export function AdaptiveSensorGrid({
           </div>
         </article>
 
-        {/* CARD 3: ACOUSTIC VOCALIZATION + REAL MICROPHONE FEED */}
+        {/* CARD 3: ACOUSTIC VOCALIZATION + LOCAL OR REMOTE MICROPHONE FEED */}
         <article className="flex flex-col justify-between rounded-2xl border border-[#E5E8EF] bg-white p-5">
           <div>
             {/* Live Microphone Oscilloscope Stage */}
             <div className="relative flex h-44 w-full flex-col justify-between overflow-hidden rounded-xl border border-[#ECEFF5] bg-[#F7F8FC] p-3.5">
               <div className="flex items-center justify-between text-[11px]">
                 <span className="font-mono font-medium text-slate-500">
-                  {sensors.micActive ? 'LIVE MIC OSCILLOSCOPE' : 'VOCAL PITCH MONITOR'}
+                  {isRemote
+                    ? 'REMOTE AUDIO MONITOR'
+                    : sensors.micActive
+                      ? 'LIVE MIC OSCILLOSCOPE'
+                      : 'VOCAL PITCH MONITOR'}
                 </span>
                 <span className="font-mono text-slate-600 tabular-nums">
-                  {sensors.micActive
-                    ? `RMS ${(sensors.micRms * 100).toFixed(1)}%`
-                    : 'MIC STANDBY'}
+                  {isRemote
+                    ? activeFeed?.hasAudio
+                      ? `RMS ${(displayedMicRms * 100).toFixed(1)}%`
+                      : 'VIDEO ONLY'
+                    : sensors.micActive
+                      ? `RMS ${(displayedMicRms * 100).toFixed(1)}%`
+                      : 'MIC STANDBY'}
                 </span>
               </div>
 
@@ -609,31 +749,37 @@ export function AdaptiveSensorGrid({
                   Real-time pitch anomaly detection for moans or cries
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => (sensors.micActive ? sensors.stopMic() : void sensors.startMic())}
-                disabled={sensors.micStarting}
-                className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                  sensors.micActive
-                    ? 'border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
-                    : 'border-slate-200 bg-white text-slate-700 hover:border-indigo-300 hover:text-indigo-700'
-                }`}
-              >
-                {sensors.micActive ? (
-                  <>
-                    <MicOff className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Stop</span>
-                  </>
-                ) : (
-                  <>
-                    <Mic className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>{sensors.micStarting ? 'Starting...' : 'Enable Mic'}</span>
-                  </>
-                )}
-              </button>
+              {isRemote ? (
+                <span className="inline-flex min-h-[34px] items-center rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 font-mono text-[11px] font-semibold text-indigo-700 whitespace-nowrap shrink-0">
+                  {activeFeed?.hasAudio ? 'Remote Audio' : 'Muted Stream'}
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => (sensors.micActive ? sensors.stopMic() : void sensors.startMic())}
+                  disabled={sensors.micStarting}
+                  className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    sensors.micActive
+                      ? 'border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
+                      : 'border-slate-200 bg-white text-slate-700 hover:border-indigo-300 hover:text-indigo-700'
+                  }`}
+                >
+                  {sensors.micActive ? (
+                    <>
+                      <MicOff className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Stop</span>
+                    </>
+                  ) : (
+                    <>
+                      <Mic className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{sensors.micStarting ? 'Starting...' : 'Enable Mic'}</span>
+                    </>
+                  )}
+                </button>
+              )}
             </div>
 
-            {sensors.micError && (
+            {!isRemote && sensors.micError && (
               <div
                 role="alert"
                 className="mt-2.5 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800"

@@ -1,7 +1,12 @@
 node_modules/
+.venv/
 build/
 dist/
+dist-server/
 coverage/
+models/*.tgz
+release/
+.vigile-token
 .DS_Store
 *.log
 .env*

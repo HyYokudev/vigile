@@ -5,23 +5,36 @@ import { AdaptiveSensorGrid } from './components/AdaptiveSensorGrid';
 import { DiscomfortTimelineChart } from './components/DiscomfortTimelineChart';
 import { AlertTriageFeed } from './components/AlertTriageFeed';
 import { EdgeSimulatorDrawer } from './components/EdgeSimulatorDrawer';
+import { FeedSourceModal, type FeedModalTab } from './components/FeedSourceModal';
+import { MobileCameraNode } from './components/MobileCameraNode';
 import { useLiveSensors } from './hooks/useLiveSensors';
+import { useRemoteFeeds } from './hooks/useRemoteFeeds';
+import {
+  apiFetch,
+  authedApiUrl,
+  getRemoteConfig,
+  isNativeMobileApp,
+  resetRemoteServerConfig,
+  subscribeRemoteConfig,
+  updateRemoteConfig,
+} from './services/remoteClient';
 import {
   computeDiscomfortIndex,
   requestGeminiTriage,
   runClassifier,
+  syncAdaptionHealthStatus,
   validateEdgePayload,
 } from './services/triageService';
 import { criticalAlarm, playVoiceAlert, stopVoiceAlert } from './services/voiceService';
 import type {
   EdgeSignalPayload,
   QuietLowLogEntry,
+  ServerConfig,
   TimelinePoint,
   TriageAlert,
   TriageTier,
 } from './types/telemetry';
 
-const BED_ID = 'BED 04 · NON-VERBAL PATIENT';
 const VOICE_PREF_STORAGE_KEY = 'neuropulse_voice_alerts_enabled';
 const LIVE_SENSOR_ESCALATION_COOLDOWN_MS = 9000;
 
@@ -69,8 +82,15 @@ function makeId(prefix: string): string {
 }
 
 export default function App() {
+  const [remoteConfig, setRemoteConfig] = useState<ServerConfig>(() => getRemoteConfig());
+  const [feedModalOpen, setFeedModalOpen] = useState(false);
+  const [feedModalTab, setFeedModalTab] = useState<FeedModalTab>('cctv');
+
   const [currentSignal, setCurrentSignal] = useState<EdgeSignalPayload>(INITIAL_BASELINE_SIGNAL);
   const [currentTier, setCurrentTier] = useState<TriageTier>('LOW');
+  const [classifierSource, setClassifierSource] = useState<'local-rules-v1' | 'adaption-api'>(
+    'local-rules-v1'
+  );
   const [discomfortIndex, setDiscomfortIndex] = useState<number>(() =>
     computeDiscomfortIndex(INITIAL_BASELINE_SIGNAL)
   );
@@ -92,6 +112,33 @@ export default function App() {
     }
   });
 
+  useEffect(() => {
+    return subscribeRemoteConfig((next) => {
+      setRemoteConfig(next);
+    });
+  }, []);
+
+  // Sync Adaption server capability once per server target so 2Hz streams don't probe unnecessarily when unconfigured
+  useEffect(() => {
+    if (remoteConfig.appMode !== 'monitor') return;
+    let cancelled = false;
+    void apiFetch('/api/health', { timeoutMs: 5000 })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((health: { adaptionConfigured?: unknown } | null) => {
+        if (cancelled || !health) return;
+        syncAdaptionHealthStatus(health);
+        if (typeof health.adaptionConfigured === 'boolean') {
+          setClassifierSource(health.adaptionConfigured ? 'adaption-api' : 'local-rules-v1');
+        }
+      })
+      .catch(() => {
+        // Ignore offline/initial startup check errors
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [remoteConfig.appMode, remoteConfig.serverUrl, remoteConfig.pairToken]);
+
   const voiceEnabledRef = useRef(voiceEnabled);
   voiceEnabledRef.current = voiceEnabled;
 
@@ -100,6 +147,8 @@ export default function App() {
   // Throttles automatic Gemini escalations from continuous 2Hz camera/mic frames
   const lastAutoEscalationRef = useRef<number>(0);
   const lastQuietLogRef = useRef<number>(0);
+
+  const activeBedLabelRef = useRef<string>(`${remoteConfig.bedId} · NON-VERBAL PATIENT`);
 
   const handleToggleVoice = useCallback(() => {
     setVoiceEnabled((prev) => {
@@ -123,20 +172,24 @@ export default function App() {
   const ingestEdgeSignal = useCallback(
     async (
       payload: EdgeSignalPayload,
-      source: 'simulator' | 'custom-json' | 'edge-stream' | 'live-sensors'
+      source: 'simulator' | 'custom-json' | 'edge-stream' | 'live-sensors' | 'remote-feed',
+      bedOverride?: string
     ) => {
       const now = new Date();
       const nowMs = now.getTime();
       const nowIso = now.toISOString();
       const nowLabel = formatClock(now);
+      const isContinuousStream = source === 'live-sensors' || source === 'remote-feed';
+      const targetBedId = bedOverride || activeBedLabelRef.current;
 
       // Pause ambient idle ticker briefly so injected or live frames stay clean
-      holdUntilRef.current = nowMs + (source === 'live-sensors' ? 4000 : 20000);
+      holdUntilRef.current = nowMs + (isContinuousStream ? 4000 : 20000);
 
       const classification = await runClassifier(payload);
 
       setCurrentSignal(payload);
       setCurrentTier(classification.tier);
+      setClassifierSource(classification.classifierSource);
       setDiscomfortIndex(classification.discomfortIndex);
       setLastUpdatedLabel(nowLabel);
 
@@ -149,13 +202,13 @@ export default function App() {
           discomfortIndex: classification.discomfortIndex,
           tier: classification.tier,
           signal: payload,
-          isEvent: source !== 'live-sensors' || classification.tier !== 'LOW',
+          isEvent: !isContinuousStream || classification.tier !== 'LOW',
         },
       ]);
 
       // TIER 1: LOW — Ignore alert, log quietly to save compute & protect privacy
       if (classification.tier === 'LOW') {
-        if (source !== 'live-sensors' || nowMs - lastQuietLogRef.current >= 5000) {
+        if (!isContinuousStream || nowMs - lastQuietLogRef.current >= 5000) {
           lastQuietLogRef.current = nowMs;
           setQuietLogs((prev) => [
             {
@@ -172,24 +225,24 @@ export default function App() {
 
       // Prevent continuous 2Hz camera/mic frames from flooding Gemini API every 500ms
       if (
-        source === 'live-sensors' &&
+        isContinuousStream &&
         nowMs - lastAutoEscalationRef.current < LIVE_SENSOR_ESCALATION_COOLDOWN_MS
       ) {
         return;
       }
-      if (source === 'live-sensors') {
+      if (isContinuousStream) {
         lastAutoEscalationRef.current = nowMs;
       }
 
       const alertId = makeId('alert');
-      const alertSource = source === 'live-sensors' ? 'edge-stream' : source;
+      const alertSource = isContinuousStream ? 'edge-stream' : source;
 
       // TIER 4: CRITICAL — Bypass cloud latency immediately!
       if (classification.tier === 'CRITICAL') {
         const criticalAlert: TriageAlert = {
           id: alertId,
           timestamp: nowIso,
-          bedId: BED_ID,
+          bedId: targetBedId,
           tier: 'CRITICAL',
           signal: payload,
           discomfortIndex: classification.discomfortIndex,
@@ -213,7 +266,7 @@ export default function App() {
           signal: payload,
           tier: 'CRITICAL',
           triggeredSignals: classification.triggeredSignals,
-          bedId: BED_ID,
+          bedId: targetBedId,
         })
           .then((result) => {
             setAlerts((prev) =>
@@ -250,7 +303,7 @@ export default function App() {
       const pendingAlert: TriageAlert = {
         id: alertId,
         timestamp: nowIso,
-        bedId: BED_ID,
+        bedId: targetBedId,
         tier: classification.tier,
         signal: payload,
         discomfortIndex: classification.discomfortIndex,
@@ -268,7 +321,7 @@ export default function App() {
           signal: payload,
           tier: classification.tier,
           triggeredSignals: classification.triggeredSignals,
-          bedId: BED_ID,
+          bedId: targetBedId,
         });
 
         let voiceProvider: TriageAlert['voiceProvider'] = 'none';
@@ -325,17 +378,61 @@ export default function App() {
     ),
   });
 
+  // Remote mobile & CCTV feeds hook
+  const remoteFeeds = useRemoteFeeds({
+    config: remoteConfig,
+    enabled: remoteConfig.appMode === 'monitor',
+    onRemotePayload: useCallback(
+      (payload: EdgeSignalPayload, meta: { feedId: string; bedId: string }) => {
+        void ingestEdgeSignal(payload, 'remote-feed', `${meta.bedId} · NON-VERBAL PATIENT`);
+      },
+      [ingestEdgeSignal]
+    ),
+  });
+
+  const remoteSourceModeRef = useRef(remoteFeeds.sourceMode);
+  remoteSourceModeRef.current = remoteFeeds.sourceMode;
+
+  const displayBedId =
+    remoteFeeds.sourceMode === 'remote' && remoteFeeds.activeFeed
+      ? `${remoteFeeds.activeFeed.bedId} · ${remoteFeeds.activeFeed.name}`
+      : `${remoteConfig.bedId || 'BED-04'} · NON-VERBAL PATIENT`;
+  activeBedLabelRef.current = displayBedId;
+
   const sensorsActive = sensors.cameraActive || sensors.micActive;
   const sensorsActiveRef = useRef(sensorsActive);
   sensorsActiveRef.current = sensorsActive;
+
+  // Stop local sensors automatically when switching to a remote feed or Camera Node mode
+  useEffect(() => {
+    if ((remoteFeeds.sourceMode === 'remote' || remoteConfig.appMode === 'camera') && sensorsActive) {
+      sensors.stopAll();
+    }
+  }, [remoteFeeds.sourceMode, remoteConfig.appMode, sensorsActive, sensors]);
 
   const handleToggleSensors = useCallback(() => {
     if (sensorsActive) {
       sensors.stopAll();
     } else {
+      remoteFeeds.selectLocalSource();
       void sensors.startBoth();
     }
-  }, [sensors, sensorsActive]);
+  }, [sensors, sensorsActive, remoteFeeds]);
+
+  const handleSwitchMode = useCallback(
+    (nextMode: ServerConfig['appMode']) => {
+      if (nextMode === 'camera') {
+        sensors.stopAll();
+      }
+      updateRemoteConfig({ appMode: nextMode });
+    },
+    [sensors]
+  );
+
+  const handleOpenFeedModal = useCallback((tab: FeedModalTab = 'cctv') => {
+    setFeedModalTab(tab);
+    setFeedModalOpen(true);
+  }, []);
 
   const handleMarkChecked = useCallback((alertId: string) => {
     const checkedIso = new Date().toISOString();
@@ -360,14 +457,22 @@ export default function App() {
     stopVoiceAlert();
   }, []);
 
-  // Live ICU clock & calm ambient telemetry heartbeat when live sensors are idle
+  // Live ICU clock & calm ambient telemetry heartbeat when live sensors & remote feeds are idle
   useEffect(() => {
+    if (remoteConfig.appMode !== 'monitor') return;
+
     const clockInterval = window.setInterval(() => {
       setClockText(formatClock(new Date()));
     }, 1000);
 
     const baselineInterval = window.setInterval(() => {
-      if (sensorsActiveRef.current || Date.now() < holdUntilRef.current) return;
+      if (
+        sensorsActiveRef.current ||
+        remoteSourceModeRef.current === 'remote' ||
+        Date.now() < holdUntilRef.current
+      ) {
+        return;
+      }
 
       const now = new Date();
       const grimace = Number((0.09 + Math.random() * 0.05).toFixed(2));
@@ -404,12 +509,17 @@ export default function App() {
       window.clearInterval(clockInterval);
       window.clearInterval(baselineInterval);
     };
-  }, []);
+  }, [remoteConfig.appMode]);
 
   // Live SSE subscription so local Python edge scripts pushing to /api/edge/signal update the UI instantly
   useEffect(() => {
-    if (typeof EventSource === 'undefined') return;
-    const source = new EventSource('/api/edge/stream');
+    if (remoteConfig.appMode !== 'monitor' || typeof EventSource === 'undefined') return;
+    const streamUrl = authedApiUrl(
+      '/api/edge/stream',
+      remoteConfig.serverUrl,
+      remoteConfig.pairToken
+    );
+    const source = new EventSource(streamUrl);
 
     source.onopen = () => {
       setEdgeStreamConnected(true);
@@ -417,11 +527,26 @@ export default function App() {
 
     source.onmessage = (event) => {
       try {
-        const parsed = JSON.parse(event.data) as { type?: string; payload?: unknown };
+        const parsed = JSON.parse(event.data) as {
+          type?: string;
+          payload?: unknown;
+          feedId?: string;
+          bedId?: string;
+        };
         if (parsed.type === 'edge-signal') {
+          // Avoid duplicate ingestion if remote WS feed is active or local sensors are running
+          if (parsed.feedId) {
+            if (remoteSourceModeRef.current === 'remote' || sensorsActiveRef.current) {
+              return;
+            }
+          }
           const check = validateEdgePayload(parsed.payload);
           if (check.valid && check.payload) {
-            void ingestEdgeSignal(check.payload, 'edge-stream');
+            void ingestEdgeSignal(
+              check.payload,
+              parsed.feedId ? 'remote-feed' : 'edge-stream',
+              parsed.bedId ? `${parsed.bedId} · NON-VERBAL PATIENT` : undefined
+            );
           }
         }
       } catch {
@@ -438,25 +563,67 @@ export default function App() {
       criticalAlarm.stop();
       stopVoiceAlert();
     };
-  }, [ingestEdgeSignal]);
+  }, [
+    ingestEdgeSignal,
+    remoteConfig.appMode,
+    remoteConfig.serverUrl,
+    remoteConfig.pairToken,
+  ]);
+
+  if (remoteConfig.appMode === 'camera') {
+    return (
+      <MobileCameraNode
+        config={remoteConfig}
+        onUpdateConfig={(patch) => updateRemoteConfig(patch)}
+        onSwitchToMonitor={() => handleSwitchMode('monitor')}
+      />
+    );
+  }
 
   const activeCriticalAlert =
     activeCriticalAlertId !== null
       ? alerts.find((a) => a.id === activeCriticalAlertId && !a.checked) ?? null
       : null;
 
+  const needsNativeServerSetup = isNativeMobileApp() && !remoteConfig.serverUrl;
+
   return (
     <div className="min-h-screen bg-[#F8F9FC] text-[#111827]">
       <MonitorHeader
-        bedId={BED_ID}
+        bedId={displayBedId}
         currentTier={currentTier}
         edgeStreamConnected={edgeStreamConnected}
         sensorsActive={sensorsActive}
         voiceEnabled={voiceEnabled}
+        appMode={remoteConfig.appMode}
+        feedSourceMode={remoteFeeds.sourceMode}
+        activeFeedName={remoteFeeds.activeFeed?.name ?? null}
+        remoteFeedCount={remoteFeeds.feeds.length}
+        remoteServerUrl={remoteConfig.serverUrl}
         onToggleVoice={handleToggleVoice}
         onToggleSensors={handleToggleSensors}
+        onSwitchMode={handleSwitchMode}
+        onOpenFeedModal={handleOpenFeedModal}
+        onSelectLocalSource={remoteFeeds.selectLocalSource}
         clockText={clockText}
       />
+
+      {needsNativeServerSetup && (
+        <div className="border-b border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900 sm:px-6">
+          <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2">
+            <span>
+              <strong>Mobile APK Setup:</strong> Connect to your Caregiver Desktop LAN or Cloudflare Tunnel URL to receive live feeds and Gemini triage alerts.
+            </span>
+            <button
+              type="button"
+              onClick={() => handleOpenFeedModal('server')}
+              className="rounded-lg border border-amber-300 bg-white px-3 py-1 font-semibold text-amber-900 hover:bg-amber-100"
+            >
+              Configure Remote Server
+            </button>
+          </div>
+        </div>
+      )}
 
       {activeCriticalAlert && (
         <CriticalEmergencyBanner
@@ -473,8 +640,17 @@ export default function App() {
           signal={currentSignal}
           discomfortIndex={discomfortIndex}
           tier={currentTier}
+          classifierSource={classifierSource}
           lastUpdatedLabel={lastUpdatedLabel}
           sensors={sensors}
+          feedSourceMode={remoteFeeds.sourceMode}
+          activeFeed={remoteFeeds.activeFeed}
+          remoteFrameDataUrl={remoteFeeds.remoteFrameDataUrl}
+          remoteMotionBands={remoteFeeds.remoteMotionBands}
+          remoteWaveform={remoteFeeds.remoteWaveform}
+          remoteMicRms={remoteFeeds.remoteMicRms}
+          onOpenFeedModal={handleOpenFeedModal}
+          onSwitchToLocal={remoteFeeds.selectLocalSource}
         />
 
         {/* Row 2: Clinical Intelligence Workspace (Timeline + Alert & Triage Feed) */}
@@ -500,6 +676,26 @@ export default function App() {
           }}
         />
       </main>
+
+      <FeedSourceModal
+        isOpen={feedModalOpen}
+        initialTab={feedModalTab}
+        onClose={() => setFeedModalOpen(false)}
+        feeds={remoteFeeds.feeds}
+        feedsLoading={remoteFeeds.feedsLoading}
+        feedsError={remoteFeeds.feedsError}
+        activeSourceMode={remoteFeeds.sourceMode}
+        activeFeedId={remoteFeeds.activeFeedId}
+        config={remoteConfig}
+        onSelectLocal={remoteFeeds.selectLocalSource}
+        onSelectRemoteFeed={remoteFeeds.selectRemoteFeed}
+        onRefreshFeeds={remoteFeeds.refreshFeeds}
+        onAddCctvFeed={remoteFeeds.addCctvFeed}
+        onDeleteCctvFeed={remoteFeeds.deleteCctvFeed}
+        onSaveConfig={(patch) => updateRemoteConfig(patch)}
+        onResetLocalServer={() => resetRemoteServerConfig()}
+        onSwitchToCameraMode={() => handleSwitchMode('camera')}
+      />
     </div>
   );
 }

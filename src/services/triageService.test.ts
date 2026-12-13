@@ -1,10 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ADAPTION_RESPONSES_ENDPOINT,
   classifyAudioPitch,
   classifyEdgeSignal,
+  classifyWithAdaption,
   computeDiscomfortIndex,
   DEMO_SCENARIOS,
+  resetAdaptionClassifierCache,
+  runClassifier,
   validateEdgePayload,
 } from './triageService';
 
@@ -118,4 +122,212 @@ test('classifyAudioPitch distinguishes normal, elevated, anomaly, and acute band
   assert.equal(classifyAudioPitch(240).level, 'ELEVATED');
   assert.equal(classifyAudioPitch(360).level, 'ANOMALY');
   assert.equal(classifyAudioPitch(490).level, 'ACUTE');
+});
+
+test('classifyWithAdaption and runClassifier fall back to local-rules-v1 when ADAPTION_MODEL_ID is unset', async () => {
+  const prevKey = process.env.ADAPTION_API_KEY;
+  const prevModel = process.env.ADAPTION_MODEL_ID;
+  delete process.env.ADAPTION_API_KEY;
+  delete process.env.ADAPTION_MODEL_ID;
+
+  try {
+    const signal = DEMO_SCENARIOS[2].payload;
+    const result = await classifyWithAdaption(signal);
+    assert.equal(result.classifierSource, 'local-rules-v1');
+    assert.equal(result.tier, 'HIGH');
+    assert.equal(result.requiresGemini, true);
+    assert.equal(result.bypassCloudLatency, false);
+
+    const viaRunner = await runClassifier(DEMO_SCENARIOS[3].payload);
+    assert.equal(viaRunner.classifierSource, 'local-rules-v1');
+    assert.equal(viaRunner.tier, 'CRITICAL');
+    assert.equal(viaRunner.bypassCloudLatency, true);
+  } finally {
+    if (prevKey !== undefined) process.env.ADAPTION_API_KEY = prevKey;
+    if (prevModel !== undefined) process.env.ADAPTION_MODEL_ID = prevModel;
+  }
+});
+
+test('classifyWithAdaption posts locked 4-field JSON to Adaption Responses API and maps all 4 tiers', async () => {
+  const origFetch = globalThis.fetch;
+  const prevKey = process.env.ADAPTION_API_KEY;
+  const prevModel = process.env.ADAPTION_MODEL_ID;
+
+  process.env.ADAPTION_API_KEY = 'test-adaption-key';
+  process.env.ADAPTION_MODEL_ID = 'adaption-vigile-v1';
+
+  const capturedRequests: Array<{ url: string; auth: string | null; body: Record<string, unknown> }> = [];
+  const tierCases: Array<{
+    mockPayload: unknown;
+    expectedTier: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+    requiresGemini: boolean;
+    bypassCloudLatency: boolean;
+    signal: (typeof DEMO_SCENARIOS)[number]['payload'];
+  }> = [
+    {
+      mockPayload: { output_text: '{"tier":"LOW"}' },
+      expectedTier: 'LOW',
+      requiresGemini: false,
+      bypassCloudLatency: false,
+      signal: DEMO_SCENARIOS[0].payload,
+    },
+    {
+      mockPayload: { output: [{ content: [{ text: 'MEDIUM' }] }] },
+      expectedTier: 'MEDIUM',
+      requiresGemini: true,
+      bypassCloudLatency: false,
+      signal: DEMO_SCENARIOS[1].payload,
+    },
+    {
+      mockPayload: { choices: [{ message: { content: '{"tier":"HIGH"}' } }] },
+      expectedTier: 'HIGH',
+      requiresGemini: true,
+      bypassCloudLatency: false,
+      signal: DEMO_SCENARIOS[2].payload,
+    },
+    {
+      mockPayload: { output_text: 'CRITICAL' },
+      expectedTier: 'CRITICAL',
+      requiresGemini: true,
+      bypassCloudLatency: true,
+      signal: DEMO_SCENARIOS[3].payload,
+    },
+  ];
+
+  try {
+    for (const c of tierCases) {
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        capturedRequests.push({
+          url: String(input),
+          auth: headers.get('authorization'),
+          body: JSON.parse(String(init?.body || '{}')) as Record<string, unknown>,
+        });
+        return new Response(JSON.stringify(c.mockPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch;
+
+      const result = await classifyWithAdaption(c.signal);
+      assert.equal(result.classifierSource, 'adaption-api');
+      assert.equal(result.tier, c.expectedTier);
+      assert.equal(result.requiresGemini, c.requiresGemini);
+      assert.equal(result.bypassCloudLatency, c.bypassCloudLatency);
+      assert.equal(result.discomfortIndex, computeDiscomfortIndex(c.signal));
+      if (c.expectedTier === 'LOW') {
+        assert.deepEqual(result.triggeredSignals, []);
+      } else {
+        assert.ok(result.triggeredSignals.length > 0);
+      }
+    }
+
+    assert.equal(capturedRequests.length, 4);
+    assert.equal(capturedRequests[0].url, ADAPTION_RESPONSES_ENDPOINT);
+    assert.equal(capturedRequests[0].auth, 'Bearer test-adaption-key');
+    assert.equal(capturedRequests[0].body.model, 'adaption-vigile-v1');
+    assert.ok(
+      String(capturedRequests[2].body.input).includes(JSON.stringify(DEMO_SCENARIOS[2].payload))
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevKey !== undefined) process.env.ADAPTION_API_KEY = prevKey;
+    else delete process.env.ADAPTION_API_KEY;
+    if (prevModel !== undefined) process.env.ADAPTION_MODEL_ID = prevModel;
+    else delete process.env.ADAPTION_MODEL_ID;
+  }
+});
+
+test('classifyWithAdaption falls back cleanly to local-rules-v1 on API timeout or HTTP 500 error', async () => {
+  const origFetch = globalThis.fetch;
+
+  try {
+    // 1. HTTP 500 response
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ error: 'upstream down' }), { status: 500 })) as typeof fetch;
+
+    const on500 = await classifyWithAdaption(DEMO_SCENARIOS[2].payload, {
+      apiKey: 'k',
+      modelId: 'm',
+      timeoutMs: 1000,
+    });
+    assert.equal(on500.classifierSource, 'local-rules-v1');
+    assert.equal(on500.tier, 'HIGH');
+
+    // 2. AbortError / timeout
+    globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          const err = new Error('The operation was aborted.');
+          err.name = 'AbortError';
+          reject(err);
+        });
+      })) as typeof fetch;
+
+    const onTimeout = await classifyWithAdaption(DEMO_SCENARIOS[3].payload, {
+      apiKey: 'k',
+      modelId: 'm',
+      timeoutMs: 30,
+    });
+    assert.equal(onTimeout.classifierSource, 'local-rules-v1');
+    assert.equal(onTimeout.tier, 'CRITICAL');
+    assert.equal(onTimeout.bypassCloudLatency, true);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('browser mode proxies via /api/adaption/classify and caches unconfigured fallback to protect 2Hz streams', async () => {
+  const origFetch = globalThis.fetch;
+  const origWindow = (globalThis as { window?: unknown }).window;
+
+  resetAdaptionClassifierCache();
+  let fetchCount = 0;
+
+  (globalThis as { window?: unknown }).window = {
+    location: { origin: 'http://127.0.0.1:3000', search: '', protocol: 'http:' },
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    dispatchEvent: () => true,
+  };
+
+  try {
+    // 1. Server configured -> returns adaption-api tier
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      fetchCount++;
+      assert.equal(String(input), '/api/adaption/classify');
+      return new Response(
+        JSON.stringify({ fallback: false, tier: 'HIGH', modelId: 'adaption-v1' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const okRes = await classifyWithAdaption(DEMO_SCENARIOS[2].payload);
+    assert.equal(okRes.classifierSource, 'adaption-api');
+    assert.equal(okRes.tier, 'HIGH');
+    assert.equal(fetchCount, 1);
+
+    // 2. Server unconfigured -> caches fallback for 30s so 2nd 2Hz call skips network
+    globalThis.fetch = (async () => {
+      fetchCount++;
+      return new Response(
+        JSON.stringify({ fallback: true, reason: 'ADAPTION_MODEL_ID not configured.' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const fb1 = await classifyWithAdaption(DEMO_SCENARIOS[1].payload);
+    const fb2 = await classifyWithAdaption(DEMO_SCENARIOS[1].payload);
+    assert.equal(fb1.classifierSource, 'local-rules-v1');
+    assert.equal(fb2.classifierSource, 'local-rules-v1');
+    assert.equal(fetchCount, 2); // 1 initial + 1 unconfigured probe, 3rd call hit 30s cache!
+  } finally {
+    resetAdaptionClassifierCache();
+    globalThis.fetch = origFetch;
+    if (origWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = origWindow;
+    }
+  }
 });

@@ -1,0 +1,32 @@
+appId: com.neuropulse.vigile
+productName: Vigile Care
+artifactName: VigileCare-${version}-win-${arch}.${ext}
+directories:
+  output: release
+  buildResources: electron
+files:
+  - dist/**/*
+  - dist-server/**/*
+  - electron/**/*
+  - package.json
+  - "!electron/*.py"
+  - "!node_modules/**/*"
+  - "node_modules/ffmpeg-static/index.js"
+  - "node_modules/ffmpeg-static/package.json"
+  - "node_modules/ffmpeg-static/ffmpeg.exe"
+  - "node_modules/ffmpeg-static/ffmpeg.exe.LICENSE"
+  - "node_modules/ffmpeg-static/LICENSE"
+asar: true
+asarUnpack:
+  - dist/**/*
+  - dist-server/**/*
+  - node_modules/ffmpeg-static/**/*
+win:
+  icon: electron/icon.ico
+  target:
+    - target: portable
+      arch:
+        - x64
+portable:
+  artifactName: VigileCare-Desktop-Portable.exe
+npmRebuild: false

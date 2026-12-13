@@ -1,3 +1,4 @@
+import { apiFetch } from './remoteClient';
 import type {
   AudioPitchAssessment,
   ClassifierResult,
@@ -345,21 +346,280 @@ export function classifyEdgeSignal(signal: EdgeSignalPayload): ClassifierResult 
   };
 }
 
+export const ADAPTION_RESPONSES_ENDPOINT = 'https://api.prod.adaptionlabs.ai/api/v1/responses';
+const ADAPTION_UNCONFIGURED_CACHE_MS = 30_000;
+const ADAPTION_TRANSIENT_BACKOFF_MS = 5_000;
+
+export interface ClassifyWithAdaptionOptions {
+  timeoutMs?: number;
+  apiKey?: string;
+  modelId?: string;
+  endpointUrl?: string;
+}
+
+let browserAdaptionSkipUntil = 0;
+
+export function markAdaptionUnconfigured(ttlMs = ADAPTION_UNCONFIGURED_CACHE_MS): void {
+  browserAdaptionSkipUntil = Date.now() + Math.max(0, ttlMs);
+}
+
+export function resetAdaptionClassifierCache(): void {
+  browserAdaptionSkipUntil = 0;
+}
+
+export function syncAdaptionHealthStatus(
+  health?: { adaptionConfigured?: unknown } | null
+): void {
+  if (!health || typeof health.adaptionConfigured !== 'boolean') return;
+  if (health.adaptionConfigured) {
+    resetAdaptionClassifierCache();
+  } else {
+    markAdaptionUnconfigured(ADAPTION_UNCONFIGURED_CACHE_MS);
+  }
+}
+
+function readEnvVar(name: string): string | undefined {
+  if (typeof process === 'undefined' || !process.env) return undefined;
+  const val = process.env[name];
+  return typeof val === 'string' && val.trim().length > 0 ? val.trim() : undefined;
+}
+
+function normalizeTierLabel(value: unknown): TriageTier | null {
+  if (typeof value !== 'string') return null;
+  const upper = value.trim().toUpperCase();
+  if (upper === 'LOW' || upper === 'MEDIUM' || upper === 'HIGH' || upper === 'CRITICAL') {
+    return upper;
+  }
+  return null;
+}
+
+function parseAdaptionTierFromText(raw: string): TriageTier | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const direct = normalizeTierLabel(trimmed);
+  if (direct) return direct;
+
+  // Attempt JSON extraction (full object or embedded JSON block)
+  const jsonCandidate =
+    trimmed.startsWith('{') && trimmed.endsWith('}')
+      ? trimmed
+      : trimmed.match(/\{[\s\S]*?\}/)?.[0];
+  if (jsonCandidate) {
+    try {
+      const parsed = JSON.parse(jsonCandidate) as Record<string, unknown>;
+      const fromJson = normalizeTierLabel(parsed.tier ?? parsed.label ?? parsed.severity);
+      if (fromJson) return fromJson;
+    } catch {
+      // Fall through to regex matching
+    }
+  }
+
+  const wordMatch = trimmed.match(/\b(CRITICAL|HIGH|MEDIUM|LOW)\b/i);
+  return wordMatch ? normalizeTierLabel(wordMatch[1]) : null;
+}
+
+function extractAdaptionTier(data: unknown): TriageTier | null {
+  if (!data) return null;
+  if (typeof data === 'string') {
+    return parseAdaptionTierFromText(data);
+  }
+  if (typeof data !== 'object') return null;
+
+  const obj = data as Record<string, unknown>;
+  const directTier = normalizeTierLabel(obj.tier);
+  if (directTier) return directTier;
+
+  if (typeof obj.output_text === 'string') {
+    const parsed = parseAdaptionTierFromText(obj.output_text);
+    if (parsed) return parsed;
+  }
+
+  if (typeof obj.rawOutput === 'string') {
+    const parsed = parseAdaptionTierFromText(obj.rawOutput);
+    if (parsed) return parsed;
+  }
+
+  if (Array.isArray(obj.output)) {
+    for (const item of obj.output) {
+      if (!item || typeof item !== 'object') continue;
+      const itemObj = item as Record<string, unknown>;
+      if (typeof itemObj.text === 'string') {
+        const parsed = parseAdaptionTierFromText(itemObj.text);
+        if (parsed) return parsed;
+      }
+      if (Array.isArray(itemObj.content)) {
+        for (const part of itemObj.content) {
+          if (!part || typeof part !== 'object') continue;
+          const partObj = part as Record<string, unknown>;
+          const candidateText = partObj.text ?? partObj.output_text;
+          if (typeof candidateText === 'string') {
+            const parsed = parseAdaptionTierFromText(candidateText);
+            if (parsed) return parsed;
+          }
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(obj.choices) && obj.choices.length > 0) {
+    const first = obj.choices[0] as { message?: { content?: unknown }; text?: unknown };
+    if (typeof first?.message?.content === 'string') {
+      const parsed = parseAdaptionTierFromText(first.message.content);
+      if (parsed) return parsed;
+    }
+    if (typeof first?.text === 'string') {
+      const parsed = parseAdaptionTierFromText(first.text);
+      if (parsed) return parsed;
+    }
+  }
+
+  return null;
+}
+
+function buildAdaptionSummaryReason(tier: TriageTier): string {
+  switch (tier) {
+    case 'CRITICAL':
+      return 'Adaption model detected sustained extreme distress. Cloud latency bypassed.';
+    case 'HIGH':
+      return 'Adaption model detected multi-signal discomfort across facial, movement, and/or vocal channels. Escalating for PAINAD clinical alert.';
+    case 'MEDIUM':
+      return 'Adaption model flagged moderate or ambiguous discomfort indicators. Requesting Gemini clinical verification.';
+    default:
+      return 'Adaption model confirmed normal resting baseline within tolerance.';
+  }
+}
+
+export function buildClassifierResultFromTier(
+  tier: TriageTier,
+  signal: EdgeSignalPayload,
+  classifierSource: ClassifierResult['classifierSource']
+): ClassifierResult {
+  return {
+    tier,
+    discomfortIndex: computeDiscomfortIndex(signal),
+    triggeredSignals: tier === 'LOW' ? [] : extractTriggerEvidence(signal),
+    summaryReason: buildAdaptionSummaryReason(tier),
+    classifierSource,
+    requiresGemini: tier !== 'LOW',
+    bypassCloudLatency: tier === 'CRITICAL',
+  };
+}
+
 /**
- * Plug-in Adapter Interface for swapping in an external Adaption API classifier later.
- *
- * Example future swap:
- *   export const adaptionClassifierAdapter: TriageClassifierAdapter = {
- *     name: 'adaption-api',
- *     async classify(signal) {
- *       const res = await fetch('/api/adaption/classify', {
- *         method: 'POST',
- *         headers: { 'Content-Type': 'application/json' },
- *         body: JSON.stringify(signal),
- *       });
- *       return res.json();
- *     },
- *   };
+ * Classifies the locked 4-field EdgeSignalPayload using Adaption Labs Responses API
+ * (in Node/server environments or when direct options are supplied) or the server proxy
+ * `/api/adaption/classify` (in browser environments so API keys stay server-side).
+ * Automatically falls back to deterministic `classifyEdgeSignal` on missing config,
+ * timeout, error, or unparseable response.
+ */
+export async function classifyWithAdaption(
+  signal: EdgeSignalPayload,
+  options: ClassifyWithAdaptionOptions = {}
+): Promise<ClassifierResult> {
+  const timeoutMs = options.timeoutMs ?? 3000;
+  const hasDirectOverrides = Boolean(
+    options.apiKey !== undefined ||
+      options.modelId !== undefined ||
+      options.endpointUrl !== undefined
+  );
+  const useBrowserProxy = typeof window !== 'undefined' && !hasDirectOverrides;
+
+  if (useBrowserProxy) {
+    if (Date.now() < browserAdaptionSkipUntil) {
+      return classifyEdgeSignal(signal);
+    }
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await apiFetch('/api/adaption/classify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(signal),
+        signal: controller.signal,
+      });
+      const data = (await response.json().catch(() => ({}))) as {
+        fallback?: boolean;
+        reason?: string;
+        tier?: unknown;
+        rawOutput?: unknown;
+      };
+
+      if (!response.ok || data.fallback) {
+        const isUnconfigured =
+          typeof data.reason === 'string' &&
+          /not configured|ADAPTION_MODEL_ID|ADAPTION_API_KEY/i.test(data.reason);
+        markAdaptionUnconfigured(
+          isUnconfigured ? ADAPTION_UNCONFIGURED_CACHE_MS : ADAPTION_TRANSIENT_BACKOFF_MS
+        );
+        return classifyEdgeSignal(signal);
+      }
+
+      const tier = extractAdaptionTier(data);
+      if (!tier) {
+        return classifyEdgeSignal(signal);
+      }
+      return buildClassifierResultFromTier(tier, signal, 'adaption-api');
+    } catch {
+      markAdaptionUnconfigured(ADAPTION_TRANSIENT_BACKOFF_MS);
+      return classifyEdgeSignal(signal);
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+
+  const apiKey = (options.apiKey ?? readEnvVar('ADAPTION_API_KEY'))?.trim();
+  const modelId = (options.modelId ?? readEnvVar('ADAPTION_MODEL_ID'))?.trim();
+  const endpointUrl = (
+    options.endpointUrl ??
+    readEnvVar('ADAPTION_RESPONSES_URL') ??
+    ADAPTION_RESPONSES_ENDPOINT
+  ).trim();
+
+  if (!apiKey || !modelId) {
+    return classifyEdgeSignal(signal);
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(endpointUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: modelId,
+        input: [
+          'Classify this non-verbal ICU patient telemetry into exactly one PAINAD-aligned triage tier: LOW, MEDIUM, HIGH, or CRITICAL.',
+          'Respond with JSON only: {"tier":"LOW|MEDIUM|HIGH|CRITICAL"}.',
+          JSON.stringify(signal),
+        ].join('\n'),
+      }),
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      return classifyEdgeSignal(signal);
+    }
+
+    const data: unknown = await response.json().catch(() => null);
+    const tier = extractAdaptionTier(data);
+    if (!tier) {
+      return classifyEdgeSignal(signal);
+    }
+    return buildClassifierResultFromTier(tier, signal, 'adaption-api');
+  } catch {
+    return classifyEdgeSignal(signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Plug-in Adapter Interface for swapping between Adaption Labs API and local rules.
  */
 export interface TriageClassifierAdapter {
   name: 'local-rules-v1' | 'adaption-api';
@@ -373,7 +633,14 @@ export const localRuleClassifierAdapter: TriageClassifierAdapter = {
   },
 };
 
-export let activeClassifierAdapter: TriageClassifierAdapter = localRuleClassifierAdapter;
+export const adaptionClassifierAdapter: TriageClassifierAdapter = {
+  name: 'adaption-api',
+  async classify(signal: EdgeSignalPayload): Promise<ClassifierResult> {
+    return classifyWithAdaption(signal);
+  },
+};
+
+export let activeClassifierAdapter: TriageClassifierAdapter = adaptionClassifierAdapter;
 
 export function setClassifierAdapter(adapter: TriageClassifierAdapter): void {
   activeClassifierAdapter = adapter;
@@ -400,7 +667,7 @@ export async function requestGeminiTriage(params: {
   triggeredSignals: string[];
   bedId: string;
 }): Promise<GeminiTriageApiResponse> {
-  const response = await fetch('/api/triage/gemini', {
+  const response = await apiFetch('/api/triage/gemini', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),

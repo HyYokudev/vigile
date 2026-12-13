@@ -6,6 +6,8 @@
  *   alarm tone without waiting on any network round-trip.
  */
 
+import { apiFetch } from './remoteClient';
+
 let activeAudioElement: HTMLAudioElement | null = null;
 let activeAudioUrl: string | null = null;
 
@@ -70,7 +72,7 @@ export async function playVoiceAlert(
   stopVoiceAlert();
 
   try {
-    const response = await fetch('/api/voice/speak', {
+    const response = await apiFetch('/api/voice/speak', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: cleanText }),

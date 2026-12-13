@@ -112,3 +112,103 @@ export interface DemoScenario {
   shortDesc: string;
   payload: EdgeSignalPayload;
 }
+
+export type FeedSourceKind =
+  | 'local-sensors'
+  | 'remote-mobile'
+  | 'cctv-rtsp'
+  | 'cctv-http'
+  | 'cctv-hls'
+  | 'edge-stream';
+
+export type FeedStatus = 'connecting' | 'live' | 'reconnecting' | 'stopped' | 'error';
+
+export interface FeedSourceInfo {
+  id: string;
+  bedId: string;
+  name: string;
+  kind: FeedSourceKind;
+  status: FeedStatus;
+  maskedUrl?: string;
+  transport?: 'tcp' | 'udp';
+  audioEnabled?: boolean;
+  hasVideo: boolean;
+  hasAudio: boolean;
+  fps?: number;
+  width?: number;
+  height?: number;
+  lastFrameAt?: string;
+  lastTelemetryAt?: string;
+  lastSignal?: EdgeSignalPayload;
+  motionBands?: number[];
+  waveform?: number[];
+  micRms?: number;
+  error?: string;
+  createdAt: string;
+  snapshotUrl?: string;
+  mjpegUrl?: string;
+}
+
+export interface TunnelStatus {
+  state: 'stopped' | 'starting' | 'running' | 'error';
+  publicUrl: string | null;
+  mode: 'none' | 'cloudflared' | 'manual';
+  binaryAvailable: boolean;
+  binaryPath?: string | null;
+  error?: string | null;
+  instructions?: string;
+  startedAt?: string | null;
+}
+
+export interface RemoteConnectInfo {
+  token: string;
+  port: number;
+  localUrls: string[];
+  publicUrl: string | null;
+  preferredBaseUrl: string;
+  tunnel: TunnelStatus;
+  mobileCameraUrl: string;
+  mobileMonitorUrl: string;
+  mobileCameraQrDataUrl: string;
+  mobileMonitorQrDataUrl: string;
+}
+
+export interface ServerConfig {
+  serverUrl: string;
+  pairToken: string;
+  bedId: string;
+  appMode: 'monitor' | 'camera';
+}
+
+export interface CctvFeedCreateInput {
+  bedId: string;
+  name: string;
+  url: string;
+  transport?: 'tcp' | 'udp';
+  audioEnabled?: boolean;
+}
+
+export interface FeedFrameMessage {
+  type: 'frame';
+  feedId?: string;
+  bedId: string;
+  sourceKind?: FeedSourceKind;
+  label?: string;
+  jpegBase64: string;
+  width?: number;
+  height?: number;
+  ts: number;
+}
+
+export interface FeedTelemetryMessage {
+  type: 'telemetry';
+  feedId?: string;
+  bedId: string;
+  sourceKind?: FeedSourceKind;
+  label?: string;
+  payload: EdgeSignalPayload;
+  motionBands?: number[];
+  waveform?: number[];
+  micRms?: number;
+  ts?: number;
+}

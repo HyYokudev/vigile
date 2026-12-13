@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { ChevronDown, ChevronUp, Code2, Copy, Check, Send } from 'lucide-react';
+import { apiUrl } from '../services/remoteClient';
 import { DEMO_SCENARIOS, validateEdgePayload } from '../services/triageService';
 import type { EdgeSignalPayload, TriageTier } from '../types/telemetry';
 
@@ -67,7 +68,10 @@ export function EdgeSimulatorDrawer({ onInjectSignal }: EdgeSimulatorDrawerProps
   };
 
   const handleCopyEndpoint = async () => {
-    const endpoint = `${window.location.origin}/api/edge/signal`;
+    const resolved = apiUrl('/api/edge/signal');
+    const endpoint = resolved.startsWith('http')
+      ? resolved
+      : `${window.location.origin}${resolved}`;
     try {
       await navigator.clipboard.writeText(endpoint);
       setCopiedEndpoint(true);
