@@ -80,6 +80,8 @@ export class VoiceCache {
   private async fetchAndSave(text: string, file: string, fileName: string): Promise<VoiceFetchResult> {
     const apiKey = process.env.ELEVENLABS_API_KEY?.trim();
     if (!apiKey) return { ok: false, reason: 'ELEVENLABS_API_KEY not configured on server.' };
+    const keyProblem = elevenLabsKeyProblem(apiKey);
+    if (keyProblem) return { ok: false, reason: keyProblem };
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
@@ -102,7 +104,16 @@ export class VoiceCache {
         }
       );
       if (!upstream.ok) {
-        return { ok: false, reason: `ElevenLabs returned HTTP ${upstream.status}.` };
+        // Say WHY (e.g. "invalid_api_key: API key ID used as API key") instead of a bare code.
+        let detail = '';
+        try {
+          const body = (await upstream.json()) as { detail?: { code?: string; message?: string } | string };
+          if (typeof body.detail === 'string') detail = body.detail;
+          else if (body.detail) detail = [body.detail.code, body.detail.message].filter(Boolean).join(': ');
+        } catch {
+          // not JSON
+        }
+        return { ok: false, reason: `ElevenLabs returned HTTP ${upstream.status}${detail ? ` (${detail.slice(0, 200)})` : ''}.` };
       }
       const audio = Buffer.from(await upstream.arrayBuffer());
       if (audio.length < 100) return { ok: false, reason: 'ElevenLabs returned an empty clip.' };
@@ -118,4 +129,17 @@ export class VoiceCache {
       clearTimeout(timer);
     }
   }
+}
+
+/**
+ * Spots the most common setup mistake: pasting the key's ID instead of the secret key.
+ * ElevenLabs secret keys start with "sk_" and are shown once, when created or rotated.
+ */
+export function elevenLabsKeyProblem(apiKey: string | undefined): string | null {
+  const key = apiKey?.trim();
+  if (!key) return null;
+  if (!key.startsWith('sk_')) {
+    return 'ELEVENLABS_API_KEY looks like a key ID, not the secret key. Secret keys start with "sk_": create or rotate a key in ElevenLabs and paste the sk_ value into .env.';
+  }
+  return null;
 }

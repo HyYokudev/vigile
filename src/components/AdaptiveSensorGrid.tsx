@@ -378,8 +378,19 @@ export function AdaptiveSensorGrid({
                   >
                     <div className="h-[62%] w-[46%] rounded-lg border border-indigo-400/80 shadow-[0_0_0_1px_rgba(255,255,255,0.45)]" />
                   </div>
-                  <div className="absolute top-2.5 left-2.5 rounded-md bg-slate-900/75 px-2 py-0.5 font-mono text-[10px] font-medium text-white backdrop-blur-xs">
-                    ON-DEVICE CV · {sensors.isCalibrated ? 'CALIBRATED' : 'LOCKING'}
+                  <div
+                    data-testid="face-monitor-status"
+                    className="absolute top-2.5 left-2.5 rounded-md bg-slate-900/75 px-2 py-0.5 font-mono text-[10px] font-medium text-white backdrop-blur-xs"
+                  >
+                    {sensors.faceStatus.source === 'landmarks' || sensors.faceStatus.landmarkerReady
+                      ? sensors.faceStatus.calibrating
+                        ? `FACE LANDMARKS · RELAX FACE ${Math.round(sensors.faceStatus.calibrationProgress * 100)}%`
+                        : !sensors.faceStatus.calibrated
+                          ? 'FACE LANDMARKS · LOOK AT CAMERA'
+                          : !sensors.faceStatus.reliable
+                            ? 'FACE LANDMARKS · HEAD TURNED (HOLDING)'
+                            : `FACE LANDMARKS · ${sensors.faceStatus.activeUnits} PAIN UNIT${sensors.faceStatus.activeUnits === 1 ? '' : 'S'}${sensors.faceStatus.neutralCapped ? ' · RECALIBRATE?' : ''}`
+                      : `ON-DEVICE CV · ${sensors.isCalibrated ? 'CALIBRATED' : 'LOCKING'} (BASIC)`}
                   </div>
                   <button
                     type="button"
@@ -450,7 +461,9 @@ export function AdaptiveSensorGrid({
                 <p className="mt-0.5 text-xs text-slate-500">
                   {isRemote
                     ? `Viewing ${activeFeed?.name || 'remote camera feed'}`
-                    : 'Tracks brow furrow & grimace tension locally'}
+                    : sensors.faceStatus.source === 'landmarks'
+                      ? 'Pain units from 52 face landmarks (brow, eyes, nose, lip) vs this patient\'s relaxed face'
+                      : 'Tracks brow furrow & grimace tension locally'}
                 </p>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
@@ -480,7 +493,7 @@ export function AdaptiveSensorGrid({
                       <button
                         type="button"
                         onClick={sensors.calibrateNeutralFace}
-                        title="Capture calm baseline face"
+                        title="Re-learn this patient's relaxed face (3 s, asks the patient to relax)"
                         aria-label="Calibrate neutral face"
                         className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 transition-colors hover:border-indigo-300 hover:text-indigo-700"
                       >

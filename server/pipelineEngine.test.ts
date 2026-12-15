@@ -197,3 +197,12 @@ test('after the patient responds, the same stillness does not start check after 
   engine.ingest(SLUMP, { bedId: 'BED-04' }); // > 60 s later: check again
   assert.equal(commands.length, 2);
 });
+
+test('voice prewarm list includes the face monitor prompts in every language', async () => {
+  const { standardPhrases } = await import('./pipelineEngine');
+  const keys = standardPhrases(['BED-04']).map((p) => p.key);
+  for (const lang of ['en', 'ta', 'hi']) {
+    assert.ok(keys.includes(`face-calibrate-${lang}`));
+    assert.ok(keys.includes(`face-pain-${lang}`));
+  }
+});

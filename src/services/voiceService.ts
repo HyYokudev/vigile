@@ -40,13 +40,14 @@ export function stopVoiceAlert(): void {
   }
 }
 
-function speakWithWebSpeech(text: string): VoicePlaybackResult {
+function speakWithWebSpeech(text: string, lang?: string): VoicePlaybackResult {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
     return { played: false, provider: 'none', detail: 'Speech synthesis unavailable' };
   }
   try {
     window.speechSynthesis.cancel();
     const utterance = new SpeechSynthesisUtterance(text);
+    if (lang) utterance.lang = lang; // so Tamil/Hindi prompts get a matching voice
     utterance.rate = 1.02;
     utterance.pitch = 1.0;
     utterance.volume = 1.0;
@@ -59,7 +60,8 @@ function speakWithWebSpeech(text: string): VoicePlaybackResult {
 
 export async function playVoiceAlert(
   text: string,
-  voiceEnabled: boolean
+  voiceEnabled: boolean,
+  options: { lang?: string } = {}
 ): Promise<VoicePlaybackResult> {
   if (!voiceEnabled) {
     return { played: false, provider: 'muted' };
@@ -97,9 +99,9 @@ export async function playVoiceAlert(
     }
 
     // ElevenLabs not configured or unavailable -> fallback to Web Speech API
-    return speakWithWebSpeech(cleanText);
+    return speakWithWebSpeech(cleanText, options.lang);
   } catch {
-    return speakWithWebSpeech(cleanText);
+    return speakWithWebSpeech(cleanText, options.lang);
   }
 }
 

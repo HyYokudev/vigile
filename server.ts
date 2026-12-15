@@ -9,6 +9,7 @@ import { CctvIngestor } from './server/cctvIngestor';
 import { LiveRelay } from './server/liveRelay';
 import { TunnelManager } from './server/tunnelManager';
 import { runGeminiTriage, toGeminiError } from './server/geminiTriage';
+import { elevenLabsKeyProblem } from './server/voiceCache';
 import { createPipeline, defaultDataDir, type Pipeline } from './server/pipelineRoutes';
 import { validateEdgePayload } from './src/services/triageService';
 import type {
@@ -233,6 +234,7 @@ export async function createVigileServer(
       status: 'ok',
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
       elevenLabsConfigured: Boolean(process.env.ELEVENLABS_API_KEY?.trim()),
+      elevenLabsKeyProblem: elevenLabsKeyProblem(process.env.ELEVENLABS_API_KEY),
       adaptionConfigured: Boolean(
         process.env.ADAPTION_API_KEY?.trim() && process.env.ADAPTION_MODEL_ID?.trim()
       ),
@@ -694,6 +696,8 @@ if (isRunningAsEntryPoint()) {
   void createVigileServer()
     .then((server) => {
       console.log(`NeuroPulse Care server listening on http://0.0.0.0:${server.port}`);
+      const voiceKeyProblem = elevenLabsKeyProblem(process.env.ELEVENLABS_API_KEY);
+      if (voiceKeyProblem) console.warn(`[voice] ${voiceKeyProblem} Using browser speech until fixed.`);
 
       const handleSignal = () => {
         void server.close().finally(() => {

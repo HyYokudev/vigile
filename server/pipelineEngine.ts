@@ -18,6 +18,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { classifyEdgeSignal } from '../src/services/triageService';
+import { FACE_PROMPTS } from '../src/services/facePrompts';
 import type {
   AnomalyType,
   ClassifierResult,
@@ -194,6 +195,11 @@ export function nurseAlertText(bedId: string, anomaly: AnomalyType | null, tier:
 /** All fixed phrases worth caching for offline playback. */
 export function standardPhrases(bedIds: string[]): { key: string; text: string }[] {
   const out: { key: string; text: string }[] = [];
+  // Face monitor prompts (spoken to the patient by the dashboard), all languages.
+  for (const lang of STIMULUS_LANGUAGES) {
+    out.push({ key: `face-calibrate-${lang}`, text: FACE_PROMPTS.calibrate[lang] });
+    out.push({ key: `face-pain-${lang}`, text: FACE_PROMPTS.painCheck[lang] });
+  }
   for (const bedId of bedIds) {
     for (const lang of STIMULUS_LANGUAGES) {
       out.push({ key: `stimulus-${lang}-${bedId}`, text: stimulusPromptText(lang, bedId) });

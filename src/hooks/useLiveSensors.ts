@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { FaceLandmarker } from '@mediapipe/tasks-vision';
+import type { FaceStatus } from '../services/faceMetrics';
+import { detectFace, loadFaceLandmarker } from '../services/faceLandmarker';
+import { FACE_PROMPTS, SPEECH_LANG, type PromptLanguage } from '../services/facePrompts';
+import { playVoiceAlert } from '../services/voiceService';
 import {
   type AdaptiveThresholds,
+  type FaceSource,
   LiveSignalProcessor,
   computeFrameMotionAndGrimace,
   detectPitchAutocorrelation,
@@ -10,7 +16,12 @@ import type { EdgeSignalPayload } from '../types/telemetry';
 
 interface UseLiveSensorsOptions {
   onLivePayload: (payload: EdgeSignalPayload) => void;
+  /** Speak face-monitor prompts (ElevenLabs, browser fallback) to the patient. */
+  voiceEnabled?: boolean;
+  voiceLanguage?: PromptLanguage;
 }
+
+export type LiveFaceStatus = FaceStatus & { source: FaceSource; landmarkerReady: boolean };
 
 export interface LiveSensorsState {
   cameraActive: boolean;
@@ -25,6 +36,7 @@ export interface LiveSensorsState {
   micRms: number;
   isCalibrated: boolean;
   adaptiveThresholds: AdaptiveThresholds;
+  faceStatus: LiveFaceStatus;
   privacyBlur: boolean;
   togglePrivacyBlur: () => void;
   startCamera: () => Promise<void>;
@@ -57,7 +69,11 @@ function describeMediaError(err: unknown, kind: 'camera' | 'microphone'): string
   return domErr?.message || `Unable to start ${kind} stream.`;
 }
 
-export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSensorsState {
+export function useLiveSensors({
+  onLivePayload,
+  voiceEnabled = false,
+  voiceLanguage = 'en',
+}: UseLiveSensorsOptions): LiveSensorsState {
   const [cameraActive, setCameraActive] = useState(false);
   const [micActive, setMicActive] = useState(false);
   const [cameraStarting, setCameraStarting] = useState(false);
@@ -73,6 +89,9 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
 
   const onLivePayloadRef = useRef(onLivePayload);
   onLivePayloadRef.current = onLivePayload;
+  const voiceRef = useRef({ enabled: voiceEnabled, lang: voiceLanguage });
+  voiceRef.current = { enabled: voiceEnabled, lang: voiceLanguage };
+  const landmarkerRef = useRef<FaceLandmarker | null>(null);
 
   // Media streams & Web Audio refs
   const videoStreamRef = useRef<MediaStream | null>(null);
@@ -89,6 +108,10 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
   const [adaptiveThresholds, setAdaptiveThresholds] = useState<AdaptiveThresholds>(() =>
     processorRef.current!.thresholds()
   );
+  const [faceStatus, setFaceStatus] = useState<LiveFaceStatus>(() => ({
+    ...processorRef.current!.faceStatus(),
+    landmarkerReady: false,
+  }));
 
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
@@ -163,6 +186,12 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
       const canvas = document.createElement('canvas');
       canvas.width = PROCESS_WIDTH;
       canvas.height = PROCESS_HEIGHT;
+
+      // Face monitor (MediaPipe Face Landmarker, local files). Loads once; if it can't
+      // run here the dashboard keeps the edge-energy grimace as a fallback.
+      void loadFaceLandmarker().then((lm) => {
+        landmarkerRef.current = lm;
+      });
 
       videoStreamRef.current = stream;
       hiddenVideoRef.current = videoEl;
@@ -294,6 +323,18 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
             );
             prevGrayRef.current = gray;
 
+            // Face landmarks -> pain units (expression, not motion), ~9 fps.
+            if (landmarkerRef.current) {
+              const events = proc.processFace(detectFace(landmarkerRef.current, video, now), nowSec);
+              const voice = voiceRef.current;
+              for (const ev of events) {
+                if (ev === 'calibration-started' || ev === 'sustained-pain') {
+                  const text = FACE_PROMPTS[ev === 'calibration-started' ? 'calibrate' : 'painCheck'][voice.lang];
+                  void playVoiceAlert(text, voice.enabled, { lang: SPEECH_LANG[voice.lang] });
+                }
+              }
+            }
+
             const wasCalibrated = proc.calibrated;
             // Adaptive baselines + smoothing (grimace re-scored vs the learned face).
             proc.processVision(vision, nowSec);
@@ -332,6 +373,7 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
 
         const { payload, thresholds } = proc.emit(emitDt, { camera: cameraActive, mic: micActive });
         setAdaptiveThresholds(thresholds);
+        setFaceStatus({ ...proc.faceStatus(), landmarkerReady: landmarkerRef.current !== null });
         onLivePayloadRef.current(payload);
       }
     }, 110);
@@ -362,6 +404,7 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
     micRms,
     isCalibrated,
     adaptiveThresholds,
+    faceStatus,
     privacyBlur,
     togglePrivacyBlur,
     startCamera,

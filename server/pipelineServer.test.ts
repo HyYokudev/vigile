@@ -6,7 +6,7 @@ import test from 'node:test';
 import { WebSocket } from 'ws';
 import { createVigileServer } from '../server';
 import { buildSirenWav } from './localSiren';
-import { VoiceCache } from './voiceCache';
+import { VoiceCache, elevenLabsKeyProblem } from './voiceCache';
 
 function openSocket(url: string): Promise<{ ws: WebSocket; messages: any[]; next: (pred: (m: any) => boolean, ms?: number) => Promise<any> }> {
   return new Promise((resolve, reject) => {
@@ -166,7 +166,7 @@ test('siren WAV has a valid header and ~2.5 s of audio', () => {
 test('voice cache: fetches once, then serves from disk with no network', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vigile-voice-'));
   const prevKey = process.env.ELEVENLABS_API_KEY;
-  process.env.ELEVENLABS_API_KEY = 'test-key';
+  process.env.ELEVENLABS_API_KEY = 'sk_test-key';
   let calls = 0;
   const cache = new VoiceCache({
     dir,
@@ -196,6 +196,28 @@ test('voice cache: fetches once, then serves from disk with no network', async (
   } finally {
     if (prevKey === undefined) delete process.env.ELEVENLABS_API_KEY;
     else process.env.ELEVENLABS_API_KEY = prevKey;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('voice: a pasted key ID (not sk_) and ElevenLabs error details are reported clearly', async () => {
+  assert.match(elevenLabsKeyProblem('abcd1234efgh5678ijkl') ?? '', /key ID, not the secret key/);
+  assert.equal(elevenLabsKeyProblem('sk_live_123'), null);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vigile-voice-err-'));
+  const prev = process.env.ELEVENLABS_API_KEY;
+  process.env.ELEVENLABS_API_KEY = 'sk_test';
+  try {
+    const cache = new VoiceCache({
+      dir,
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ detail: { code: 'invalid_api_key', message: 'bad key' } }), { status: 401 })) as typeof fetch,
+    });
+    const r = await cache.getOrFetch('hello');
+    assert.equal(r.ok, false);
+    assert.match(r.ok ? '' : r.reason, /HTTP 401 \(invalid_api_key: bad key\)/);
+  } finally {
+    if (prev === undefined) delete process.env.ELEVENLABS_API_KEY;
+    else process.env.ELEVENLABS_API_KEY = prev;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

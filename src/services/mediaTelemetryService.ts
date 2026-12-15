@@ -11,6 +11,7 @@
  */
 
 import { CLINICAL_THRESHOLDS } from './triageService';
+import { FacePainEstimator, type FaceEvent, type FaceObservation, type FaceStatus } from './faceMetrics';
 
 export interface AudioFrameMetrics {
   pitchHz: number;
@@ -302,8 +303,14 @@ export class AdaptiveBaselineTracker {
  * The dashboard's per-tick webcam + mic processing (previously inline in useLiveSensors),
  * as a plain class so it can be unit-tested and simulated.
  */
+export type FaceSource = 'landmarks' | 'edge-heuristic';
+
 export class LiveSignalProcessor {
   readonly tracker: AdaptiveBaselineTracker;
+  /** Facial pain from MediaPipe blendshapes (preferred over the edge heuristic). */
+  readonly face = new FacePainEstimator();
+  private landmarkFreshFrames = 0;
+  faceSource: FaceSource = 'edge-heuristic';
 
   constructor(options: { adaptive?: boolean } = {}) {
     this.tracker = new AdaptiveBaselineTracker({ enabled: options.adaptive ?? true });
@@ -322,7 +329,14 @@ export class LiveSignalProcessor {
     v: { movementVelocity: number; rawEdgeEnergy: number; roiFlux: number; motionBands?: number[] },
     nowSec?: number
   ): number {
-    const grimace = grimaceFromEdge(v.rawEdgeEnergy, v.roiFlux, this.tracker.faceReference() ?? this.baselineEdge);
+    const edgeGrimace = grimaceFromEdge(v.rawEdgeEnergy, v.roiFlux, this.tracker.faceReference() ?? this.baselineEdge);
+    // Prefer the landmark-based pain score whenever the face monitor is running and
+    // calibrated (it reads expression, not motion); otherwise the old edge heuristic.
+    const faceStatus = this.face.status();
+    const useLandmarks = this.landmarkFreshFrames > 0 && faceStatus.calibrated && faceStatus.grimace !== null;
+    if (this.landmarkFreshFrames > 0) this.landmarkFreshFrames--;
+    this.faceSource = useLandmarks ? 'landmarks' : 'edge-heuristic';
+    const grimace = useLandmarks ? (faceStatus.grimace as number) : edgeGrimace;
     this.latestRawEdge = v.rawEdgeEnergy;
     if (this.baselineEdge === null && v.rawEdgeEnergy > 3) {
       this.baselineEdge = v.rawEdgeEnergy;
@@ -335,6 +349,23 @@ export class LiveSignalProcessor {
     this.smoothedMovement = this.smoothedMovement * 0.55 + adapted * 0.45;
     this.smoothedGrimace = this.smoothedGrimace * 0.65 + grimace * 0.35;
     return grimace;
+  }
+
+  /**
+   * One face-landmark frame (from faceLandmarker.detectFace). Returns events for the
+   * dashboard to act on: calibration-started (speak the "relax your face" prompt),
+   * calibration-done, sustained-pain (speak the check-in).
+   */
+  processFace(obs: FaceObservation, nowSec: number): FaceEvent[] {
+    this.landmarkFreshFrames = 5;
+    return this.face.update(obs, nowSec, {
+      bodyMoving: this.smoothedMovement >= 0.25,
+      episodeActive: this.sustained > 0,
+    });
+  }
+
+  faceStatus(): FaceStatus & { source: FaceSource } {
+    return { ...this.face.status(), source: this.faceSource };
   }
 
   processAudio(m: AudioFrameMetrics, nowSec?: number): void {
@@ -375,7 +406,9 @@ export class LiveSignalProcessor {
   }
 
   calibrateNeutralFace(): boolean {
-    if (this.latestRawEdge <= 2) return false;
+    // Landmark face: start a fresh 3 s neutral-face calibration.
+    this.face.recalibrate();
+    if (this.latestRawEdge <= 2) return true;
     this.baselineEdge = this.latestRawEdge;
     this.tracker.resetFacialBaseline(this.latestRawEdge);
     this.smoothedGrimace = 0.1;
@@ -391,10 +424,14 @@ export class LiveSignalProcessor {
   resetCamera(): void {
     this.baselineEdge = null;
     this.calibrated = false;
+    this.face.recalibrate();
+    this.landmarkFreshFrames = 0;
   }
 
   reset(): void {
     this.tracker.reset();
+    this.face.recalibrate();
+    this.landmarkFreshFrames = 0;
     this.baselineEdge = null;
     this.calibrated = false;
     this.sustained = 0;

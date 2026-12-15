@@ -382,6 +382,9 @@ export default function App() {
       },
       [ingestEdgeSignal]
     ),
+    // Face monitor speaks to the patient (calibration, pain check-in) via ElevenLabs,
+    // only when Voice Alerts are on.
+    voiceEnabled,
   });
   sensorsAdaptiveThresholdsRef.current = sensors.cameraActive
     ? sensors.adaptiveThresholds
