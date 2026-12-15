@@ -8,6 +8,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { IncomingMessage } from 'node:http';
 import type express from 'express';
 import type { Request, Response } from 'express';
@@ -22,7 +23,7 @@ import {
   type StimulusLanguage,
 } from './pipelineEngine';
 import { TELEMETRY_PATH, TelemetryHub } from './telemetryHub';
-import { VoiceCache } from './voiceCache';
+import { VoiceCache, findVoiceBankDir } from './voiceCache';
 
 export interface PipelineOptions {
   checkAuth: (request: IncomingMessage) => { authorized: boolean };
@@ -58,7 +59,11 @@ function bedIdFrom(value: unknown, fallback = 'BED-04'): string {
 }
 
 export function createPipeline(options: PipelineOptions): Pipeline {
-  const voiceCache = new VoiceCache({ dir: path.join(options.dataDir, 'voice-cache') });
+  const voiceCache = new VoiceCache({
+    dir: path.join(options.dataDir, 'voice-cache'),
+    // Recorded ElevenLabs lines (public/voice): human voice with no API key or network.
+    bankDir: findVoiceBankDir([process.cwd(), path.dirname(fileURLToPath(import.meta.url)), path.join(path.dirname(fileURLToPath(import.meta.url)), '..')]),
+  });
   const siren = new LocalSiren({ dir: options.dataDir, enabled: options.localSiren });
   const bedIds = options.bedIds?.length ? options.bedIds : ['BED-04'];
 

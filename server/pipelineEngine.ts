@@ -19,6 +19,7 @@
 import { randomUUID } from 'node:crypto';
 import { classifyEdgeSignal } from '../src/services/triageService';
 import { FACE_PROMPTS } from '../src/services/facePrompts';
+import { PATIENT_PHRASES, nurseAlertFor, nurseAlertText as bankNurseAlertText } from '../src/services/voiceBank';
 import type {
   AnomalyType,
   ClassifierResult,
@@ -154,42 +155,27 @@ const STIMULUS_GRACE_MS = 400;
 
 const TIER_RANK: Record<TriageTier, number> = { LOW: 0, MEDIUM: 1, HIGH: 2, CRITICAL: 3 };
 
-const STIMULUS_PROMPTS: Record<StimulusLanguage, (bed: string) => string> = {
-  en: (bed) => `Bed ${bed}, just checking in. Can you hear me? Please move your hand.`,
-  // Verify by ear with a native speaker before the demo.
-  ta: () => 'வணக்கம். நான் சொல்வது உங்களுக்குக் கேட்கிறதா? தயவுசெய்து உங்கள் கையை அசையுங்கள்.',
-  hi: () => 'नमस्ते। क्या आप मुझे सुन सकते हैं? कृपया अपना हाथ हिलाइए।',
-};
-
-export function stimulusPromptText(language: StimulusLanguage, bedId: string): string {
-  return STIMULUS_PROMPTS[language](spokenBedNumber(bedId));
+/**
+ * Spoken to the patient during an Active Stimulus Check. Same words as the recorded
+ * ElevenLabs clips (src/services/voiceBank.ts) so they play in a human voice, offline.
+ */
+export function stimulusPromptText(language: StimulusLanguage, _bedId?: string): string {
+  return PATIENT_PHRASES.stimulus[language];
 }
 
-/** "BED-04" / "Bed 04 · Non-verbal" -> "04"; falls back to the raw id. */
+/** "BED-04" / "Bed 04 · Non-verbal" -> "4"; falls back to the raw id. */
 export function spokenBedNumber(bedId: string): string {
   const match = bedId.match(/(\d+)/);
-  return match ? match[1] : bedId;
+  return match ? String(Number(match[1])) : bedId;
 }
 
-/** Immediate nurse-facing line for CRITICAL / HIGH, spoken before Gemini replies. */
+/**
+ * Immediate nurse-facing line for CRITICAL / HIGH, spoken before Gemini replies.
+ * "Bed 4. Urgent… the patient isn't responding. Please go to the bedside right now."
+ */
 export function nurseAlertText(bedId: string, anomaly: AnomalyType | null, tier: TriageTier): string {
-  const bed = spokenBedNumber(bedId);
-  switch (anomaly) {
-    case 'BED_FALL':
-      return `Emergency. Bed ${bed}, possible fall out of bed. Please check now.`;
-    case 'UNRESPONSIVE':
-      return `Emergency. Bed ${bed}, patient is not responding. Please check now.`;
-    case 'BED_EXIT_ATTEMPT':
-      return `Bed ${bed}, patient may be getting out of bed. Please go to the bedside now.`;
-    case 'AGITATION':
-      return tier === 'CRITICAL'
-        ? `Emergency. Bed ${bed}, severe agitation. Please check now.`
-        : `Bed ${bed}, sustained agitation. Please check on the patient.`;
-    default:
-      return tier === 'CRITICAL'
-        ? `Emergency. Bed ${bed}, critical distress. Please check now.`
-        : `Bed ${bed}, signs of distress. Please check on the patient.`;
-  }
+  const line = nurseAlertFor(tier, anomaly) ?? (tier === 'CRITICAL' ? 'generic-critical' : 'generic-high');
+  return bankNurseAlertText(bedId, line);
 }
 
 /** All fixed phrases worth caching for offline playback. */

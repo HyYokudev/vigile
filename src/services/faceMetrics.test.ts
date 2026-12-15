@@ -41,7 +41,7 @@ function run(
   from: number,
   seconds: number,
   units: (t: number) => Partial<Record<string, number>>,
-  opts: { yaw?: number; noFace?: boolean; moving?: boolean } = {},
+  opts: { yaw?: number; noFace?: boolean; moving?: boolean; signature?: number[] } = {},
   seed = 1
 ) {
   const j = rng(seed);
@@ -50,7 +50,11 @@ function run(
   for (; t < from + seconds; t += 0.1) {
     events.push(
       ...est.update(
-        { blendshapes: opts.noFace ? null : face(units(t), j), matrix: yawMatrix(opts.yaw ?? 0) },
+        {
+          blendshapes: opts.noFace ? null : face(units(t), j),
+          matrix: yawMatrix(opts.yaw ?? 0),
+          signature: opts.signature ?? null,
+        },
         t,
         { bodyMoving: opts.moving }
       )
@@ -163,13 +167,44 @@ test('pain building slowly over 30 s is not learned away; 10 minutes later it st
   assert.ok(long.score >= 0.6, `after 10 min ${long.score}`);
 });
 
-test('grimacing during calibration: neutral is capped, flagged, and pain still shows', () => {
+test('grimacing during calibration: pain is never learned as neutral, and shows at once', () => {
   const est = new FacePainEstimator();
   const pain = { brow: 0.7, squint: 0.7, cheek: 0.55, sneer: 0.45 };
   const cal = run(est, 0, 4, () => pain);
-  assert.equal(est.status().neutralCapped, true);
+  assert.equal(est.status().calibrated, false, 'a grimacing face must not become the neutral');
+  assert.equal(est.status().neutralSource, 'population');
+  assert.ok(cal.score >= 0.6, `pain shows during calibration ${cal.score}`);
   const r = run(est, cal.t, 6, () => pain);
-  assert.ok(r.score >= 0.35, `pain after bad calibration ${r.score}`);
+  assert.ok(r.score >= 0.6, `pain still shows ${r.score}`);
+  assert.ok(r.events.includes('sustained-pain'));
+});
+
+test('a face is scored from the first second (no 0 while calibrating)', () => {
+  const est = new FacePainEstimator();
+  const r = run(est, 0, 1, () => ({ brow: 0.65, squint: 0.7, cheek: 0.5, sneer: 0.4 }));
+  assert.ok(r.score >= 0.5, `first-second pain ${r.score}`);
+  const relaxed = new FacePainEstimator();
+  const r2 = run(relaxed, 0, 1, () => ({}));
+  assert.ok(r2.score < 0.15, `first-second relaxed ${r2.score}`);
+});
+
+test('a different face (photo held up / new patient) drops the old neutral', () => {
+  const est = new FacePainEstimator();
+  const me = [0.36, 0.55, 0.62, 1.5, 0.3, 1.1];
+  const other = [0.33, 0.66, 0.55, 1.33, 0.36, 1.0];
+  // Person A has a strong resting frown: learned as their neutral.
+  const cal = run(est, 0, 4, () => ({ brow: 0.3, squint: 0.4 }), { signature: me });
+  assert.equal(est.status().calibrated, true);
+  // A photo of someone else in pain appears: scored against the population, not A's frown.
+  const r = run(est, cal.t, 3, () => ({ brow: 0.6, squint: 0.65, cheek: 0.45, sneer: 0.35 }), { signature: other });
+  assert.ok(r.events.includes('new-face'), 'new face noticed');
+  assert.equal(est.status().neutralSource, 'population');
+  assert.ok(r.score >= 0.5, `other face's pain ${r.score}`);
+  // Same person again with the same shape: no new-face event.
+  const est2 = new FacePainEstimator();
+  const c2 = run(est2, 0, 4, () => ({}), { signature: me });
+  const r2 = run(est2, c2.t, 5, () => ({}), { signature: me.map((v) => v * 1.02) });
+  assert.ok(!r2.events.includes('new-face'), 'same face kept');
 });
 
 test('neutral drift is slow and capped', () => {
@@ -186,4 +221,10 @@ test('recalibrate starts over', () => {
   est.recalibrate();
   assert.equal(est.status().calibrated, false);
   assert.equal(est.status().grimace, null);
+});
+
+test('reports eye closure for the responsiveness check', () => {
+  const est = new FacePainEstimator();
+  run(est, 0, 1, () => ({ blink: 0.9 }));
+  assert.ok((est.status().eyeClosure ?? 0) > 0.8);
 });

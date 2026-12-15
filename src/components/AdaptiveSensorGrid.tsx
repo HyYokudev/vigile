@@ -31,6 +31,36 @@ interface AdaptiveSensorGridProps {
   remoteMicRms: number;
   onOpenFeedModal: (tab?: 'cctv' | 'connect' | 'server') => void;
   onSwitchToLocal: () => void;
+  visionEnabled?: boolean;
+  onToggleVision?: () => void;
+}
+
+function faceLine(sensors: LiveSensorsState): string {
+  const f = sensors.faceStatus;
+  if (!(f.source === 'landmarks' || f.landmarkerReady)) {
+    return `ON-DEVICE CV · ${sensors.isCalibrated ? 'CALIBRATED' : 'LOCKING'} (BASIC)`;
+  }
+  if (f.grimace === null) return 'FACE · LOOK AT CAMERA';
+  if (!f.reliable) return 'FACE · HEAD TURNED (HOLDING)';
+  const units = `${f.activeUnits} PAIN UNIT${f.activeUnits === 1 ? '' : 'S'}`;
+  if (f.calibrating) return `FACE · ${units} · LEARNING NEUTRAL ${Math.round(f.calibrationProgress * 100)}%`;
+  return `FACE · ${units} · ${f.neutralSource === 'personal' ? 'OWN NEUTRAL' : 'AVERAGE NEUTRAL'}`;
+}
+
+function lifeLine(sensors: LiveSensorsState): { text: string; tone: string } | null {
+  const l = sensors.lifeStatus;
+  const p = sensors.poseStatus;
+  const posture = p.fallDetected ? ' · FALL DETECTED' : p.posture === 'LYING' ? ' · LYING' : '';
+  if (l.phase === 'unresponsive') return { text: `NO RESPONSE TO CHECK${posture}`, tone: 'bg-red-600/90' };
+  if (l.phase === 'checking') {
+    return { text: `ASKING PATIENT TO RESPOND · ${Math.ceil(l.checkSecondsLeft ?? 0)}s${posture}`, tone: 'bg-amber-500/90' };
+  }
+  if (!l.personVisible) return p.fallDetected ? { text: 'FALL DETECTED · OUT OF VIEW', tone: 'bg-red-600/90' } : null;
+  const last = l.lastSign ? l.lastSign.replace('-', ' ').toUpperCase() : 'WATCHING';
+  return {
+    text: `SIGNS OF LIFE · ${last} ${Math.round(l.secondsWithoutSign)}s AGO${posture}`,
+    tone: p.fallDetected ? 'bg-red-600/90' : 'bg-slate-900/75',
+  };
 }
 
 const SOURCE_KIND_BADGE: Record<FeedSourceKind, string> = {
@@ -99,7 +129,11 @@ export function AdaptiveSensorGrid({
   remoteMicRms,
   onOpenFeedModal,
   onSwitchToLocal,
+  visionEnabled = true,
+  onToggleVision,
 }: AdaptiveSensorGridProps) {
+  const life = lifeLine(sensors);
+  const vision = sensors.visionStatus;
   const videoPreviewRef = useRef<HTMLVideoElement | null>(null);
   const waveformCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -382,15 +416,7 @@ export function AdaptiveSensorGrid({
                     data-testid="face-monitor-status"
                     className="absolute top-2.5 left-2.5 rounded-md bg-slate-900/75 px-2 py-0.5 font-mono text-[10px] font-medium text-white backdrop-blur-xs"
                   >
-                    {sensors.faceStatus.source === 'landmarks' || sensors.faceStatus.landmarkerReady
-                      ? sensors.faceStatus.calibrating
-                        ? `FACE LANDMARKS · RELAX FACE ${Math.round(sensors.faceStatus.calibrationProgress * 100)}%`
-                        : !sensors.faceStatus.calibrated
-                          ? 'FACE LANDMARKS · LOOK AT CAMERA'
-                          : !sensors.faceStatus.reliable
-                            ? 'FACE LANDMARKS · HEAD TURNED (HOLDING)'
-                            : `FACE LANDMARKS · ${sensors.faceStatus.activeUnits} PAIN UNIT${sensors.faceStatus.activeUnits === 1 ? '' : 'S'}${sensors.faceStatus.neutralCapped ? ' · RECALIBRATE?' : ''}`
-                      : `ON-DEVICE CV · ${sensors.isCalibrated ? 'CALIBRATED' : 'LOCKING'} (BASIC)`}
+                    {faceLine(sensors)}
                   </div>
                   <button
                     type="button"
@@ -404,6 +430,41 @@ export function AdaptiveSensorGrid({
                       <Eye className="h-4 w-4" aria-hidden="true" />
                     )}
                   </button>
+                  <div className="pointer-events-none absolute right-2.5 bottom-2.5 left-2.5 flex flex-col items-start gap-1">
+                    {life && (
+                      <div
+                        data-testid="life-status"
+                        className={`rounded-md px-2 py-0.5 font-mono text-[10px] font-semibold text-white backdrop-blur-xs ${life.tone}`}
+                      >
+                        {life.text}
+                      </div>
+                    )}
+                    <div className="pointer-events-auto flex max-w-full items-center gap-1.5">
+                      <button
+                        type="button"
+                        data-testid="vision-toggle"
+                        onClick={onToggleVision}
+                        title={visionEnabled ? 'AI vision on: a small still frame goes to Gemini every 8 s. Click to turn off.' : 'AI vision off. Click to turn on.'}
+                        className={`rounded-md px-2 py-0.5 font-mono text-[10px] font-semibold text-white backdrop-blur-xs ${visionEnabled ? 'bg-indigo-600/85' : 'bg-slate-500/80'}`}
+                      >
+                        AI VISION {visionEnabled ? 'ON' : 'OFF'}
+                      </button>
+                      {visionEnabled && (
+                        <div
+                          data-testid="vision-status"
+                          className="truncate rounded-md bg-slate-900/75 px-2 py-0.5 font-mono text-[10px] text-white backdrop-blur-xs"
+                        >
+                          {vision.latest
+                            ? `${vision.latest.level.toUpperCase()} · ${vision.latest.summary} (${vision.latest.ageSec}s)`
+                            : vision.pending
+                              ? 'LOOKING…'
+                              : vision.error
+                                ? `UNAVAILABLE · ${vision.error.slice(0, 60)}`
+                                : 'WAITING FOR A PERSON'}
+                        </div>
+                      )}
+                    </div>
+                  </div>
                 </>
               ) : (
                 /* Sculptural Light Geometric Vision Illustration when camera is idle */

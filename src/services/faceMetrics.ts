@@ -17,8 +17,13 @@
  * side of the face (stroke patients often cannot move one side).
  *
  * Robustness rules (each one is tested in faceMetrics.test.ts):
- *  - Per-patient neutral face: 3 s calibration on a calm, frontal face; units are
- *    measured ABOVE the patient's own resting face (some people frown at rest).
+ *  - Scored from the FIRST frame against a population-average resting face; once the
+ *    patient's own neutral face is learned (3 s of calm, relaxed, frontal frames) units
+ *    are measured above THAT (some people frown at rest).
+ *  - Calibration only accepts frames that already look relaxed, so a face that is in
+ *    pain (or a photo of one) is never learned as "neutral".
+ *  - A different face (face-shape signature changes, e.g. a new patient or a photo held
+ *    up to the camera) drops the old neutral at once and goes back to the population.
  *  - Neutral drifts only slowly (tau 2 min), only on relaxed, still, frontal frames,
  *    never during an alert, and is capped near the calibration, so ongoing pain can
  *    never be learned as "neutral".
@@ -39,6 +44,49 @@ export interface FaceObservation {
   blendshapes: Blendshapes | null;
   /** 4x4 facial transformation matrix (column-major), if available. */
   matrix?: number[] | null;
+  /**
+   * Face-shape signature (scale-free ratios of landmark distances, see faceSignature()).
+   * Used to notice that a DIFFERENT face is in front of the camera (a new patient, or a
+   * photo held up), so one person's neutral face is never used to score another's.
+   */
+  signature?: number[] | null;
+}
+
+type Point3 = { x: number; y: number; z: number };
+
+/**
+ * Scale-free face-shape ratios from the 478 Face Landmarker points (pixel units).
+ * Upper-face distances only: they barely change with expression or talking.
+ */
+export function faceSignature(points: Point3[] | null | undefined, width: number, height: number): number[] | null {
+  if (!points || points.length < 468 || width <= 0 || height <= 0) return null;
+  const p = (i: number) => ({ x: points[i].x * width, y: points[i].y * height, z: points[i].z * width });
+  const d = (a: number, b: number) => {
+    const A = p(a);
+    const B = p(b);
+    return Math.hypot(A.x - B.x, A.y - B.y, A.z - B.z);
+  };
+  const iod = d(33, 263); // outer eye corners
+  if (!(iod > 1)) return null;
+  return [
+    d(133, 362) / iod, // inner eye corners
+    d(168, 1) / iod, // nose bridge -> tip
+    d(10, 168) / iod, // forehead -> nose bridge
+    d(234, 454) / iod, // face width at the cheeks
+    d(1, 13) / iod, // nose tip -> upper lip
+    d(70, 300) / iod, // brow span
+  ];
+}
+
+/** Mean relative difference between two signatures (0 = same shape). */
+export function signatureDistance(a: number[] | null | undefined, b: number[] | null | undefined): number | null {
+  if (!a || !b || a.length !== b.length || a.length === 0) return null;
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) {
+    if (!(a[i] > 0) || !(b[i] > 0)) return null;
+    sum += Math.abs(Math.log(a[i] / b[i]));
+  }
+  return sum / a.length;
 }
 
 export interface PainUnits {
@@ -103,7 +151,30 @@ const RESTING_CAP: Record<UnitName, number> = {
   jawOpen: 0.3,
 };
 
+/**
+ * Typical RESTING blendshape levels for an average adult on a webcam. Used until the
+ * patient's own neutral face is learned (and for any new face), so a face is scored
+ * from the very first frame - a photo or a new patient never reads "0 until calibrated".
+ */
+export const POPULATION_NEUTRAL: PainUnits = {
+  browLower: 0.1,
+  cheekRaise: 0.1,
+  lidTighten: 0.35,
+  noseWrinkle: 0.04,
+  lipRaise: 0.08,
+  eyesClosed: 0.2,
+  mouthStretch: 0.08,
+  jawOpen: 0.06,
+};
+
 const CALIBRATION_SEC = 3;
+/** Calibration only accepts frames that look relaxed against the population neutral. */
+const RELAXED_FOR_CALIBRATION = 0.3;
+/** Face-shape distance above this, held for NEW_FACE_SEC, = a different face. */
+export const NEW_FACE_DISTANCE = 0.1;
+const NEW_FACE_SEC = 1.5;
+/** Face lost this long, then back: compare shapes again before trusting the neutral. */
+const FACE_LOST_SEC = 4;
 const NEUTRAL_TAU_SEC = 120;
 const NEUTRAL_MAX_RISE = 0.12; // neutral may drift at most this far above calibration
 const NEUTRAL_MAX_FALL = 0.15;
@@ -167,7 +238,7 @@ export function painScore(u: PainUnits): { score: number; activeUnits: number; p
   return { score, activeUnits, pspi };
 }
 
-export type FaceEvent = 'calibration-started' | 'calibration-done' | 'sustained-pain';
+export type FaceEvent = 'calibration-started' | 'calibration-done' | 'sustained-pain' | 'new-face';
 
 export interface FaceStatus {
   /** Smoothed facial pain score 0..1, or null before any reliable face. */
@@ -184,6 +255,12 @@ export interface FaceStatus {
   neutralDrift: number;
   /** True when a calibration value had to be capped (patient may have been in pain). */
   neutralCapped: boolean;
+  /** Whose neutral face the score is measured against. */
+  neutralSource: 'personal' | 'population';
+  /** Mean of both eyes' blink blendshape (0 open .. 1 closed), last reliable frame. */
+  eyeClosure: number | null;
+  /** Face-shape distance from the calibrated face (null = unknown). */
+  identityDistance: number | null;
 }
 
 export class FacePainEstimator {
@@ -201,16 +278,38 @@ export class FacePainEstimator {
   private reliable = false;
   private painSince: number | null = null;
   private lastPainEventAt = -Infinity;
+  private calibSignatures: number[][] = [];
+  private refSignature: number[] | null = null;
+  private differentSince: number | null = null;
+  private identityDistance: number | null = null;
+  private lastFaceSeenT: number | null = null;
+  private eyeClosure: number | null = null;
 
   /** Forget the neutral face and calibrate again (e.g. new patient). */
   recalibrate(): void {
     this.calibSamples = [];
+    this.calibSignatures = [];
     this.calibStartedAt = null;
     this.calibration = null;
     this.neutral = null;
     this.neutralCapped = false;
     this.smoothed = null;
     this.painSince = null;
+    this.refSignature = null;
+    this.differentSince = null;
+    this.identityDistance = null;
+  }
+
+  /** A different face: drop the personal neutral, score against the population. */
+  private forgetPersonalNeutral(t: number): void {
+    this.calibSamples = [];
+    this.calibSignatures = [];
+    this.calibration = null;
+    this.neutral = null;
+    this.neutralCapped = false;
+    this.refSignature = null;
+    this.differentSince = null;
+    this.calibStartedAt = t;
   }
 
   /**
@@ -236,18 +335,42 @@ export class FacePainEstimator {
       this.painSince = null;
       return events;
     }
+    const faceWasLost = this.lastFaceSeenT !== null && t - this.lastFaceSeenT > FACE_LOST_SEC;
+    this.lastFaceSeenT = t;
     this.lastReliableT = t;
     const raw = rawUnits(bs);
+    this.eyeClosure = ((bs.eyeBlinkLeft ?? 0) + (bs.eyeBlinkRight ?? 0)) / 2;
     const calm = !opts.bodyMoving && !opts.episodeActive;
 
-    // ---- calibration of the patient's own neutral face
+    // ---- is this still the same face? (new patient, or a photo held up to the camera)
+    const sig = obs.signature ?? null;
+    this.identityDistance = signatureDistance(sig, this.refSignature);
+    if (this.calibration && this.identityDistance !== null) {
+      if (this.identityDistance > NEW_FACE_DISTANCE || (faceWasLost && this.identityDistance > NEW_FACE_DISTANCE * 0.7)) {
+        if (this.differentSince === null) this.differentSince = t;
+        if (t - this.differentSince >= NEW_FACE_SEC || faceWasLost) {
+          this.forgetPersonalNeutral(t);
+          events.push('new-face');
+        }
+      } else {
+        this.differentSince = null;
+      }
+    }
+
+    // Score against the patient's own neutral face once learned, else the population's.
+    const popScore = painScore(normalizedUnits(raw, POPULATION_NEUTRAL)).score;
+
+    // ---- calibration of the patient's own neutral face (relaxed, calm frames only)
     if (!this.calibration) {
-      if (this.calibStartedAt === null) {
-        this.calibStartedAt = t;
+      if (this.calibStartedAt === null || events.includes('new-face')) {
+        if (this.calibStartedAt === null) this.calibStartedAt = t;
         events.push('calibration-started');
       }
-      if (calm) this.calibSamples.push(raw);
-      if (this.calibSamples.length >= 8 && t - this.calibStartedAt >= CALIBRATION_SEC) {
+      if (calm && popScore < RELAXED_FOR_CALIBRATION) {
+        this.calibSamples.push(raw);
+        if (sig) this.calibSignatures.push(sig);
+      }
+      if (this.calibSamples.length >= 8 && t - (this.calibStartedAt ?? t) >= CALIBRATION_SEC) {
         const neutral = {} as PainUnits;
         for (const name of UNIT_NAMES) {
           const vals = this.calibSamples.map((s) => s[name]).sort((a, b) => a - b);
@@ -257,12 +380,14 @@ export class FacePainEstimator {
         }
         this.calibration = { ...neutral };
         this.neutral = neutral;
+        this.refSignature = averageSignature(this.calibSignatures);
         this.calibSamples = [];
+        this.calibSignatures = [];
         events.push('calibration-done');
       }
     }
 
-    const units = normalizedUnits(raw, this.neutral);
+    const units = normalizedUnits(raw, this.neutral ?? POPULATION_NEUTRAL);
     const { score, activeUnits } = painScore(units);
     this.lastUnits = units;
     this.activeUnits = activeUnits;
@@ -280,23 +405,21 @@ export class FacePainEstimator {
       }
     }
 
-    // ---- temporal smoothing (only meaningful once calibrated)
-    if (this.calibration) {
-      if (this.smoothed === null || dt === 0) {
-        this.smoothed = score;
-      } else {
-        const a = 1 - Math.exp(-dt / SMOOTH_TAU_SEC);
-        this.smoothed += a * (score - this.smoothed);
+    // ---- temporal smoothing (from the first reliable frame: no "0 until calibrated")
+    if (this.smoothed === null || dt === 0) {
+      this.smoothed = score;
+    } else {
+      const a = 1 - Math.exp(-dt / SMOOTH_TAU_SEC);
+      this.smoothed += a * (score - this.smoothed);
+    }
+    if (this.smoothed >= SUSTAINED_PAIN_LEVEL) {
+      if (this.painSince === null) this.painSince = t;
+      if (t - this.painSince >= SUSTAINED_PAIN_SEC && t - this.lastPainEventAt >= PAIN_EVENT_COOLDOWN_SEC) {
+        this.lastPainEventAt = t;
+        events.push('sustained-pain');
       }
-      if (this.smoothed >= SUSTAINED_PAIN_LEVEL) {
-        if (this.painSince === null) this.painSince = t;
-        if (t - this.painSince >= SUSTAINED_PAIN_SEC && t - this.lastPainEventAt >= PAIN_EVENT_COOLDOWN_SEC) {
-          this.lastPainEventAt = t;
-          events.push('sustained-pain');
-        }
-      } else {
-        this.painSince = null;
-      }
+    } else {
+      this.painSince = null;
     }
     return events;
   }
@@ -312,7 +435,7 @@ export class FacePainEstimator {
         ? 0
         : clamp((this.lastT - this.calibStartedAt) / CALIBRATION_SEC, 0, 0.99);
     return {
-      grimace: this.calibration && this.smoothed !== null ? Number(this.smoothed.toFixed(3)) : null,
+      grimace: this.smoothed !== null ? Number(this.smoothed.toFixed(3)) : null,
       reliable: this.reliable,
       calibrating: !this.calibration && this.calibStartedAt !== null,
       calibrated: Boolean(this.calibration),
@@ -323,6 +446,17 @@ export class FacePainEstimator {
       pitch: this.angles ? Number(this.angles.pitch.toFixed(1)) : null,
       neutralDrift: Number(drift.toFixed(3)),
       neutralCapped: this.neutralCapped,
+      neutralSource: this.calibration ? 'personal' : 'population',
+      eyeClosure: this.eyeClosure === null ? null : Number(this.eyeClosure.toFixed(3)),
+      identityDistance: this.identityDistance === null ? null : Number(this.identityDistance.toFixed(3)),
     };
   }
+}
+
+function averageSignature(list: number[][]): number[] | null {
+  if (list.length === 0) return null;
+  const n = list[0].length;
+  const out = Array<number>(n).fill(0);
+  for (const s of list) for (let i = 0; i < n; i++) out[i] += s[i] / list.length;
+  return out;
 }

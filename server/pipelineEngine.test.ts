@@ -49,7 +49,7 @@ test('BED_FALL fires CRITICAL once, sounds the siren, and asks Gemini for the lo
   await Promise.resolve();
   assert.equal(decisions().length, 1);
   assert.equal(decisions()[0].tier, 'CRITICAL');
-  assert.match(decisions()[0].voiceText ?? '', /Bed 04, possible fall/);
+  assert.match(decisions()[0].voiceText ?? '', /Bed 4\. Urgent… it looks like the patient has fallen/);
   assert.deepEqual(criticals, ['BED_FALL']);
   assert.deepEqual(geminiCalls, ['CRITICAL']);
   assert.equal(engine.getFunnel().nurseAlerts, 1);
@@ -90,7 +90,7 @@ test('no movement for 8 s escalates to CRITICAL UNRESPONSIVE', () => {
   const last = decisions().at(-1)!;
   assert.equal(last.tier, 'CRITICAL');
   assert.equal(last.anomalyType, 'UNRESPONSIVE');
-  assert.match(last.voiceText ?? '', /not responding/);
+  assert.match(last.voiceText ?? '', /isn't responding/);
   assert.deepEqual(criticals, ['UNRESPONSIVE']);
   assert.equal(engine.getFunnel().escalatedNoResponse, 1);
 });

@@ -8,7 +8,7 @@
  */
 
 import type { FaceLandmarker } from '@mediapipe/tasks-vision';
-import type { Blendshapes, FaceObservation } from './faceMetrics';
+import { faceSignature, type Blendshapes, type FaceObservation } from './faceMetrics';
 
 let loading: Promise<FaceLandmarker | null> | null = null;
 let lastError: string | null = null;
@@ -31,9 +31,11 @@ export function loadFaceLandmarker(): Promise<FaceLandmarker | null> {
           numFaces: 1,
           outputFaceBlendshapes: true,
           outputFacialTransformationMatrixes: true,
-          minFaceDetectionConfidence: 0.5,
-          minFacePresenceConfidence: 0.5,
-          minTrackingConfidence: 0.5,
+          // A little lower than default so a photo on a phone, a patient further away or
+          // a dim ward still gets a face; MediaPipe's tracker keeps it stable.
+          minFaceDetectionConfidence: 0.4,
+          minFacePresenceConfidence: 0.4,
+          minTrackingConfidence: 0.4,
         });
       try {
         return await make('GPU');
@@ -62,7 +64,8 @@ export function detectFace(landmarker: FaceLandmarker, video: HTMLVideoElement, 
     const blendshapes: Blendshapes = {};
     for (const c of cats) blendshapes[c.categoryName] = c.score;
     const matrix = result.facialTransformationMatrixes?.[0]?.data ?? null;
-    return { blendshapes, matrix: matrix ? Array.from(matrix) : null };
+    const signature = faceSignature(result.faceLandmarks?.[0] ?? null, video.videoWidth, video.videoHeight);
+    return { blendshapes, matrix: matrix ? Array.from(matrix) : null, signature };
   } catch {
     return { blendshapes: null };
   }

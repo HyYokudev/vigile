@@ -11,8 +11,17 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const ELEVENLABS_MODEL_ID = 'eleven_flash_v2_5';
-const DEFAULT_VOICE_ID = '21m00Tcm4TlvDq8ikWAM';
+import { NURSE_ALERTS, PATIENT_PHRASES, RECORDED_BEDS, type NurseAlert } from '../src/services/voiceBank';
+
+/**
+ * Live (free-text) speech: eleven_multilingual_v2 is ElevenLabs' most natural,
+ * human-sounding stable model (flash/turbo trade naturalness for speed); the voice
+ * settings below keep some expressiveness instead of a flat read-out.
+ */
+export const ELEVENLABS_MODEL_ID = 'eleven_multilingual_v2';
+/** Same warm Indian-English voice as the recorded clips ("Jyothi"). */
+const DEFAULT_VOICE_ID = 'QCzL5yD6UcwZgNMhRj6G';
+const VOICE_SETTINGS = { stability: 0.42, similarity_boost: 0.8, style: 0.3, use_speaker_boost: true };
 const CLIP_NAME = /^[a-f0-9]{40}\.mp3$/;
 
 export type VoiceFetchResult =
@@ -23,6 +32,50 @@ export interface VoiceCacheOptions {
   dir: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  /** Folder of recorded clips (public/voice). Their lines play with no API key at all. */
+  bankDir?: string | null;
+}
+
+/** Folder with the recorded ElevenLabs clips, in dev (public/) or a build (dist/). */
+export function findVoiceBankDir(roots: string[] = [process.cwd()]): string | null {
+  for (const root of roots) {
+    for (const rel of ['public/voice', 'dist/voice', 'voice']) {
+      const dir = path.join(root, rel);
+      if (fs.existsSync(path.join(dir, 'stimulus-en.mp3'))) return dir;
+    }
+  }
+  return null;
+}
+
+function normalizeText(text: string): string {
+  return text.trim().replace(/\s+/g, ' ');
+}
+
+/** Drops a leading ID3v2 tag so two MP3 clips can be joined into one playable file. */
+function stripId3(buf: Buffer): Buffer {
+  if (buf.length > 10 && buf.toString('latin1', 0, 3) === 'ID3') {
+    const size = ((buf[6] & 0x7f) << 21) | ((buf[7] & 0x7f) << 14) | ((buf[8] & 0x7f) << 7) | (buf[9] & 0x7f);
+    return buf.subarray(Math.min(buf.length, 10 + size));
+  }
+  return buf;
+}
+
+/** text -> list of clip files that say it (joined when more than one). */
+export function buildVoiceBank(bankDir: string | null | undefined): Map<string, string[]> {
+  const bank = new Map<string, string[]>();
+  if (!bankDir) return bank;
+  const add = (text: string, files: string[]) => {
+    const full = files.map((f) => path.join(bankDir, f));
+    if (full.every((f) => fs.existsSync(f))) bank.set(normalizeText(text), full);
+  };
+  for (const [phrase, langs] of Object.entries(PATIENT_PHRASES)) {
+    for (const [lang, text] of Object.entries(langs)) add(text, [`${phrase}-${lang}.mp3`]);
+  }
+  for (const [alert, text] of Object.entries(NURSE_ALERTS) as [NurseAlert, string][]) {
+    add(text, [`alert-${alert}.mp3`]);
+    for (const n of RECORDED_BEDS) add(`Bed ${n}. ${text}`, [`bed-${n}.mp3`, `alert-${alert}.mp3`]);
+  }
+  return bank;
 }
 
 export class VoiceCache {
@@ -30,11 +83,37 @@ export class VoiceCache {
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
   private readonly inFlight = new Map<string, Promise<VoiceFetchResult>>();
+  private readonly bank: Map<string, string[]>;
 
   constructor(options: VoiceCacheOptions) {
     this.dir = options.dir;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.timeoutMs = options.timeoutMs ?? 8000;
+    this.bank = buildVoiceBank(options.bankDir);
+  }
+
+  /** Number of lines available from recorded clips. */
+  bankSize(): number {
+    return this.bank.size;
+  }
+
+  /** Copies a recorded line into the cache under its normal name. Returns it, or null. */
+  private fromBank(text: string): string | null {
+    const files = this.bank.get(normalizeText(text));
+    if (!files) return null;
+    const name = this.fileNameFor(text);
+    const target = path.join(this.dir, name);
+    if (fs.existsSync(target)) return name;
+    try {
+      const parts = files.map((f, i) => (i === 0 ? fs.readFileSync(f) : stripId3(fs.readFileSync(f))));
+      fs.mkdirSync(this.dir, { recursive: true });
+      const tmp = `${target}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, Buffer.concat(parts));
+      fs.renameSync(tmp, target);
+      return name;
+    } catch {
+      return null;
+    }
   }
 
   voiceId(): string {
@@ -52,7 +131,8 @@ export class VoiceCache {
   /** Returns the cached file name if this exact phrase is on disk, else null. */
   cachedFileName(text: string): string | null {
     const name = this.fileNameFor(text);
-    return fs.existsSync(path.join(this.dir, name)) ? name : null;
+    if (fs.existsSync(path.join(this.dir, name))) return name;
+    return this.fromBank(text);
   }
 
   /** Resolves a clip name from /api/voice/clip/:name to a safe absolute path, or null. */
@@ -69,6 +149,7 @@ export class VoiceCache {
     const fileName = this.fileNameFor(clean);
     const file = path.join(this.dir, fileName);
     if (fs.existsSync(file)) return { ok: true, file, fileName, cached: true };
+    if (this.fromBank(clean)) return { ok: true, file, fileName, cached: true };
 
     const running = this.inFlight.get(fileName);
     if (running) return running;
@@ -98,7 +179,7 @@ export class VoiceCache {
           body: JSON.stringify({
             text,
             model_id: ELEVENLABS_MODEL_ID,
-            voice_settings: { stability: 0.65, similarity_boost: 0.75 },
+            voice_settings: VOICE_SETTINGS,
           }),
           signal: controller.signal,
         }

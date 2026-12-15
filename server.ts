@@ -10,6 +10,7 @@ import { LiveRelay } from './server/liveRelay';
 import { TunnelManager } from './server/tunnelManager';
 import { runGeminiTriage, toGeminiError } from './server/geminiTriage';
 import { elevenLabsKeyProblem } from './server/voiceCache';
+import { assessFrame, parseImage } from './server/visionAssess';
 import { createPipeline, defaultDataDir, type Pipeline } from './server/pipelineRoutes';
 import { validateEdgePayload } from './src/services/triageService';
 import type {
@@ -440,6 +441,20 @@ export async function createVigileServer(
   });
 
   // Server-side Gemini clinical triage endpoint for Tiers 2, 3, and 4
+  // AI vision second opinion on one small still frame (never stored). See server/visionAssess.ts.
+  app.post('/api/vision/assess', async (req: Request, res: Response) => {
+    const image = parseImage((req.body as { image?: unknown } | undefined)?.image);
+    if (!image) {
+      res.status(400).json({ ok: false, reason: 'Send {"image": "data:image/jpeg;base64,..."} (under 64 KB).' });
+      return;
+    }
+    try {
+      res.status(200).json(await assessFrame(image));
+    } catch (err) {
+      res.status(200).json({ ok: false, reason: err instanceof Error ? err.message : 'Vision check failed.' });
+    }
+  });
+
   app.post('/api/triage/gemini', async (req: Request, res: Response) => {
     const body = req.body as {
       signal?: unknown;

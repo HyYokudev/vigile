@@ -1,12 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { FaceLandmarker } from '@mediapipe/tasks-vision';
+import type { FaceLandmarker, PoseLandmarker } from '@mediapipe/tasks-vision';
 import type { FaceStatus } from '../services/faceMetrics';
 import { detectFace, loadFaceLandmarker } from '../services/faceLandmarker';
-import { FACE_PROMPTS, SPEECH_LANG, type PromptLanguage } from '../services/facePrompts';
+import { detectPose, loadPoseLandmarker } from '../services/poseLandmarker';
+import type { PoseStatus } from '../services/poseMetrics';
+import type { ResponsivenessStatus } from '../services/responsiveness';
+import {
+  PATIENT_PHRASES,
+  SPEECH_LANG,
+  patientClipUrl,
+  type PatientPhrase,
+  type PromptLanguage,
+} from '../services/voiceBank';
 import { playVoiceAlert } from '../services/voiceService';
+import { apiFetch } from '../services/remoteClient';
 import {
   type AdaptiveThresholds,
   type FaceSource,
+  type VisionOpinion,
   LiveSignalProcessor,
   computeFrameMotionAndGrimace,
   detectPitchAutocorrelation,
@@ -19,9 +30,26 @@ interface UseLiveSensorsOptions {
   /** Speak face-monitor prompts (ElevenLabs, browser fallback) to the patient. */
   voiceEnabled?: boolean;
   voiceLanguage?: PromptLanguage;
+  /** Send a small still frame to Gemini every few seconds for a second opinion. */
+  visionEnabled?: boolean;
 }
 
 export type LiveFaceStatus = FaceStatus & { source: FaceSource; landmarkerReady: boolean };
+
+export interface LiveVisionStatus {
+  enabled: boolean;
+  pending: boolean;
+  /** Latest opinion and how old it is. */
+  latest: (VisionOpinion & { ageSec: number }) | null;
+  /** Level confirmed on 2 frames in a row (feeds the tier). */
+  confirmed: VisionOpinion['level'] | null;
+  error: string | null;
+}
+
+/** Seconds between AI vision snapshots while someone is in view. */
+const VISION_INTERVAL_MS = 8000;
+const VISION_RETRY_MS = 20000;
+const SNAPSHOT_WIDTH = 320;
 
 export interface LiveSensorsState {
   cameraActive: boolean;
@@ -37,6 +65,11 @@ export interface LiveSensorsState {
   isCalibrated: boolean;
   adaptiveThresholds: AdaptiveThresholds;
   faceStatus: LiveFaceStatus;
+  poseStatus: PoseStatus & { ready: boolean };
+  lifeStatus: ResponsivenessStatus;
+  visionStatus: LiveVisionStatus;
+  /** Nurse checked the patient: clear latched alarms (unresponsive, fall). */
+  acknowledgePatient: () => void;
   privacyBlur: boolean;
   togglePrivacyBlur: () => void;
   startCamera: () => Promise<void>;
@@ -73,6 +106,7 @@ export function useLiveSensors({
   onLivePayload,
   voiceEnabled = false,
   voiceLanguage = 'en',
+  visionEnabled = true,
 }: UseLiveSensorsOptions): LiveSensorsState {
   const [cameraActive, setCameraActive] = useState(false);
   const [micActive, setMicActive] = useState(false);
@@ -92,6 +126,12 @@ export function useLiveSensors({
   const voiceRef = useRef({ enabled: voiceEnabled, lang: voiceLanguage });
   voiceRef.current = { enabled: voiceEnabled, lang: voiceLanguage };
   const landmarkerRef = useRef<FaceLandmarker | null>(null);
+  const poseLandmarkerRef = useRef<PoseLandmarker | null>(null);
+  const visionEnabledRef = useRef(visionEnabled);
+  visionEnabledRef.current = visionEnabled;
+  const snapshotCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const visionRef = useRef({ inFlight: false, nextAt: 0, error: null as string | null });
+  const tickCountRef = useRef(0);
 
   // Media streams & Web Audio refs
   const videoStreamRef = useRef<MediaStream | null>(null);
@@ -112,6 +152,18 @@ export function useLiveSensors({
     ...processorRef.current!.faceStatus(),
     landmarkerReady: false,
   }));
+  const [poseStatus, setPoseStatus] = useState<PoseStatus & { ready: boolean }>(() => ({
+    ...processorRef.current!.poseStatus(),
+    ready: false,
+  }));
+  const [lifeStatus, setLifeStatus] = useState<ResponsivenessStatus>(() => processorRef.current!.lifeStatus());
+  const [visionStatus, setVisionStatus] = useState<LiveVisionStatus>({
+    enabled: visionEnabled,
+    pending: false,
+    latest: null,
+    confirmed: null,
+    error: null,
+  });
 
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
@@ -191,6 +243,10 @@ export function useLiveSensors({
       // run here the dashboard keeps the edge-energy grimace as a fallback.
       void loadFaceLandmarker().then((lm) => {
         landmarkerRef.current = lm;
+      });
+      // Body (posture, falls, limb movement for the signs-of-life check).
+      void loadPoseLandmarker().then((pl) => {
+        poseLandmarkerRef.current = pl;
       });
 
       videoStreamRef.current = stream;
@@ -288,6 +344,14 @@ export function useLiveSensors({
     }
   }, []);
 
+  const acknowledgePatient = useCallback(() => {
+    const proc = processorRef.current;
+    if (proc) {
+      proc.acknowledge(performance.now() / 1000);
+      setLifeStatus(proc.lifeStatus());
+    }
+  }, []);
+
   const togglePrivacyBlur = useCallback(() => {
     setPrivacyBlur((prev) => !prev);
   }, []);
@@ -297,6 +361,80 @@ export function useLiveSensors({
     if (!cameraActive && !micActive) return;
 
     let lastTick = performance.now();
+
+    const speakToPatient = (phrase: PatientPhrase) => {
+      const voice = voiceRef.current;
+      void playVoiceAlert(PATIENT_PHRASES[phrase][voice.lang], voice.enabled, {
+        lang: SPEECH_LANG[voice.lang],
+        clips: [patientClipUrl(phrase, voice.lang)],
+      });
+    };
+
+    const handleLifeEvents = (events: ReturnType<LiveSignalProcessor['updateLife']>) => {
+      for (const ev of events) {
+        if (ev.type === 'check-started') {
+          speakToPatient('stimulus');
+          // Ask the AI vision check for a look right now as well.
+          visionRef.current.nextAt = Math.min(visionRef.current.nextAt, performance.now());
+        } else if (ev.type === 'responded') {
+          speakToPatient('responded');
+        }
+      }
+    };
+
+    const requestVision = (video: HTMLVideoElement, nowMs: number) => {
+      const proc = processorRef.current!;
+      if (!snapshotCanvasRef.current) snapshotCanvasRef.current = document.createElement('canvas');
+      const c = snapshotCanvasRef.current;
+      const w = SNAPSHOT_WIDTH;
+      const h = Math.round((SNAPSHOT_WIDTH * (video.videoHeight || 480)) / (video.videoWidth || 640));
+      c.width = w;
+      c.height = h;
+      const ctx = c.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(video, 0, 0, w, h);
+      const image = c.toDataURL('image/jpeg', 0.62);
+      visionRef.current.inFlight = true;
+      visionRef.current.nextAt = nowMs + VISION_INTERVAL_MS;
+      void apiFetch('/api/vision/assess', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image }),
+        timeoutMs: 15000,
+      })
+        .then((r) => r.json())
+        .then((data: { ok?: boolean; provider?: string; reason?: string; assessment?: {
+          personVisible: boolean; distressLevel: VisionOpinion['level']; summary: string;
+          appearsUnresponsive: boolean; painExpression: boolean; } }) => {
+          if (!data?.ok || !data.assessment) {
+            visionRef.current.error = data?.reason ?? 'AI vision unavailable';
+            visionRef.current.nextAt = performance.now() + VISION_RETRY_MS;
+            return;
+          }
+          visionRef.current.error = null;
+          const a = data.assessment;
+          const t = performance.now() / 1000;
+          const { requestCheck } = proc.processVisionOpinion(
+            {
+              level: a.distressLevel,
+              summary: a.summary,
+              appearsUnresponsive: a.appearsUnresponsive,
+              painExpression: a.painExpression,
+              personVisible: a.personVisible,
+              provider: data.provider,
+            },
+            t
+          );
+          if (requestCheck) handleLifeEvents(proc.responsiveness.requestCheck(requestCheck, t));
+        })
+        .catch(() => {
+          visionRef.current.error = 'AI vision unreachable';
+          visionRef.current.nextAt = performance.now() + VISION_RETRY_MS;
+        })
+        .finally(() => {
+          visionRef.current.inFlight = false;
+        });
+    };
     const intervalId = window.setInterval(() => {
       const now = performance.now();
       const dtSec = Math.min(1, Math.max(0.05, (now - lastTick) / 1000));
@@ -326,13 +464,24 @@ export function useLiveSensors({
             // Face landmarks -> pain units (expression, not motion), ~9 fps.
             if (landmarkerRef.current) {
               const events = proc.processFace(detectFace(landmarkerRef.current, video, now), nowSec);
-              const voice = voiceRef.current;
               for (const ev of events) {
-                if (ev === 'calibration-started' || ev === 'sustained-pain') {
-                  const text = FACE_PROMPTS[ev === 'calibration-started' ? 'calibrate' : 'painCheck'][voice.lang];
-                  void playVoiceAlert(text, voice.enabled, { lang: SPEECH_LANG[voice.lang] });
-                }
+                if (ev === 'calibration-started') speakToPatient('calibrate');
+                else if (ev === 'sustained-pain') speakToPatient('pain');
               }
+            }
+            // Body pose, every other frame (~4.5 fps is plenty for posture and falls).
+            tickCountRef.current++;
+            if (poseLandmarkerRef.current && tickCountRef.current % 2 === 0) {
+              const aspect = video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 4 / 3;
+              proc.processPose(detectPose(poseLandmarkerRef.current, video, now), nowSec, aspect);
+            }
+            // Signs of life -> Active Stimulus Check (spoken) -> unresponsive.
+            handleLifeEvents(proc.updateLife(nowSec));
+
+            // AI vision second opinion on a small still frame while someone is in view.
+            const someoneInView = proc.lifeStatus().personVisible;
+            if (visionEnabledRef.current && someoneInView && now >= visionRef.current.nextAt && !visionRef.current.inFlight) {
+              requestVision(video, now);
             }
 
             const wasCalibrated = proc.calibrated;
@@ -374,6 +523,16 @@ export function useLiveSensors({
         const { payload, thresholds } = proc.emit(emitDt, { camera: cameraActive, mic: micActive });
         setAdaptiveThresholds(thresholds);
         setFaceStatus({ ...proc.faceStatus(), landmarkerReady: landmarkerRef.current !== null });
+        setPoseStatus({ ...proc.poseStatus(), ready: poseLandmarkerRef.current !== null });
+        setLifeStatus(proc.lifeStatus());
+        const vs = proc.visionState(nowSec);
+        setVisionStatus({
+          enabled: visionEnabledRef.current,
+          pending: visionRef.current.inFlight,
+          latest: vs.latest ? { ...vs.latest, ageSec: Math.max(0, Math.round(nowSec - vs.latest.at)) } : null,
+          confirmed: vs.confirmed,
+          error: visionRef.current.error,
+        });
         onLivePayloadRef.current(payload);
       }
     }, 110);
@@ -405,6 +564,10 @@ export function useLiveSensors({
     isCalibrated,
     adaptiveThresholds,
     faceStatus,
+    poseStatus,
+    lifeStatus,
+    visionStatus,
+    acknowledgePatient,
     privacyBlur,
     togglePrivacyBlur,
     startCamera,

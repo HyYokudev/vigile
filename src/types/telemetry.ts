@@ -52,7 +52,21 @@ export interface EdgeSignalPayload {
   breathing_detected?: boolean;
   /** 0-1 confidence of the current anomaly label. */
   event_confidence?: number;
+  /**
+   * Seconds movement has stayed above the CRITICAL agitation line, on its OWN timer.
+   * (duration_sec counts any raised cue, so one spike after 10 s of mild cues must not
+   * read as "10 s of extreme agitation".) Falls back to duration_sec when absent.
+   */
+  extreme_motion_sec?: number;
+  /** Seconds that 2+ HIGH-level cues have been present together (own timer). */
+  multi_cue_sec?: number;
+  /** AI vision second opinion on a still frame, confirmed on 2 frames in a row. */
+  vision_level?: VisionLevel;
+  /** One-line description from the AI vision check. */
+  vision_summary?: string;
 }
+
+export type VisionLevel = 'none' | 'mild' | 'moderate' | 'severe' | 'critical';
 
 export type TriageTier = 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
 

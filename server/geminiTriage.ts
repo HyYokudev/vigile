@@ -16,7 +16,11 @@ import type { EdgeSignalPayload, TriageTier } from '../src/types/telemetry';
 import { callGemmaJson, gemmaAvailable, gemmaModel, type GemmaCallOptions } from './gemmaFallback';
 import type { PipelineDecision } from './pipelineEngine';
 
-export const GEMINI_MODEL = 'gemini-4-hydrogen';
+export const GEMINI_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-4-hydrogen';
+/** Tried in order when the main model is overloaded (503) or times out. */
+export function geminiModels(): string[] {
+  return [...new Set([GEMINI_MODEL, 'gemini-3.8-flash', 'gemini-3.5-flash-lite'])];
+}
 const GEMINI_TIMEOUT_MS = 8000;
 const RATE_LIMIT_COOLDOWN_MS = 60_000;
 
@@ -371,7 +375,7 @@ function buildSpec(tier: Exclude<TriageTier, 'LOW'>, ctx: string): TierSpec {
   if (tier === 'HIGH') {
     return {
       contents: `Generate a structured PAINAD-informed caregiver alert for this clear distress event in a non-verbal patient.\n\n${ctx}`,
-      systemInstruction: `You are a caregiver alert generator using the PAINAD observational scale (0-10) as a screening guide, not a diagnosis. Score only items that are observable in the telemetry; unobservable items are 0. Suggest strictly non-diagnostic bedside checks (repositioning, airway/IV line check, comfort check, alerting the bedside nurse). Keep voiceSummary to exactly 1 spoken sentence under 25 words. ${NON_DIAGNOSTIC}`,
+      systemInstruction: `You are a caregiver alert generator using the PAINAD observational scale (0-10) as a screening guide, not a diagnosis. Score only items that are observable in the telemetry; unobservable items are 0. Suggest strictly non-diagnostic bedside checks (repositioning, airway/IV line check, comfort check, alerting the bedside nurse). voiceSummary is spoken aloud to the nurse by a human-sounding voice: exactly 1 natural sentence under 25 words, the way a calm, experienced colleague would say it on the ward. Start with the bed (e.g. 'Bed 4'), say what you see in plain words (e.g. 'looks like she's in a lot of pain'), then the ask. No scores, numbers, jargon or the word PAINAD. ${NON_DIAGNOSTIC}`,
       schema: {
         type: Type.OBJECT,
         properties: {
@@ -379,7 +383,7 @@ function buildSpec(tier: Exclude<TriageTier, 'LOW'>, ctx: string): TierSpec {
           painadScore: { type: Type.INTEGER, description: 'PAINAD-informed estimate from 0 to 10.' },
           triggerEvidence: { type: Type.ARRAY, items: { type: Type.STRING }, description: '2-4 concise phrases stating the exact cues that fired.' },
           suggestedFirstCheck: { type: Type.STRING, description: 'Clear, actionable, non-diagnostic first bedside check.' },
-          voiceSummary: { type: Type.STRING, description: 'Exactly 1 spoken sentence announcing bed, severity and the immediate check.' },
+          voiceSummary: { type: Type.STRING, description: 'One natural spoken sentence to the nurse, like a calm colleague: bed, what is happening in plain words, the ask. No scores or jargon.' },
           painadBreakdown: {
             type: Type.OBJECT,
             properties: {
@@ -408,7 +412,7 @@ function buildSpec(tier: Exclude<TriageTier, 'LOW'>, ctx: string): TierSpec {
         painadScore: { type: Type.INTEGER, description: 'PAINAD-informed estimate 0-10 from observable items only.' },
         incidentSummary: { type: Type.STRING, description: 'Concise 1-2 sentence clinical handoff summary of what was observed.' },
         immediateCaregiverSteps: { type: Type.STRING, description: 'Immediate non-diagnostic bedside safety checks.' },
-        voiceSummary: { type: Type.STRING, description: '1 urgent spoken sentence under 20 words for hands-free alert.' },
+        voiceSummary: { type: Type.STRING, description: 'One urgent but human spoken sentence under 20 words, like a colleague calling for help: bed, what happened in plain words, go now. No scores or jargon.' },
       },
       required: ['severityLabel', 'painadScore', 'incidentSummary', 'immediateCaregiverSteps', 'voiceSummary'],
     },
@@ -440,25 +444,41 @@ async function runChain(
       reasons.push('GEMINI_API_KEY not configured');
     } else {
       try {
+        let usedModel = GEMINI_MODEL;
         const text = deps.gemini
           ? await withTimeout(deps.gemini(spec), deps.geminiTimeoutMs ?? GEMINI_TIMEOUT_MS)
-          : await withTimeout(
-              generateWithRetry(() =>
-                ai!.models.generateContent({
-                  model: GEMINI_MODEL,
-                  contents: spec.contents,
-                  config: {
-                    systemInstruction: spec.systemInstruction,
-                    thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-                    responseMimeType: 'application/json',
-                    responseSchema: spec.schema as never,
-                  },
-                })
-              ).then((r) => r.text ?? ''),
-              deps.geminiTimeoutMs ?? GEMINI_TIMEOUT_MS
-            );
+          : await (async () => {
+              // The main model is sometimes "experiencing high demand" (503): try the
+              // lighter Gemini models before leaving Gemini for Gemma.
+              let lastErr: unknown;
+              for (const model of geminiModels()) {
+                try {
+                  usedModel = model;
+                  return await withTimeout(
+                    ai!.models
+                      .generateContent({
+                        model,
+                        contents: spec.contents,
+                        config: {
+                          systemInstruction: spec.systemInstruction,
+                          ...(model === GEMINI_MODEL ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+                          responseMimeType: 'application/json',
+                          responseSchema: spec.schema as never,
+                        },
+                      })
+                      .then((r) => r.text ?? ''),
+                    deps.geminiTimeoutMs ?? GEMINI_TIMEOUT_MS
+                  );
+                } catch (err) {
+                  lastErr = err;
+                  const status = toGeminiError(err).status;
+                  if (status === 429 || (status >= 400 && status < 500 && status !== 404)) break;
+                }
+              }
+              throw lastErr;
+            })();
         const parsed = spec.normalize(JSON.parse(text.trim() || '{}'));
-        if (parsed) return { data: parsed, provider: 'gemini', model: GEMINI_MODEL };
+        if (parsed) return { data: parsed, provider: 'gemini', model: usedModel };
         reasons.push('Gemini reply was incomplete');
       } catch (err) {
         const e = err instanceof SyntaxError ? new GeminiError('Gemini reply was not valid JSON.', 502) : toGeminiError(err);

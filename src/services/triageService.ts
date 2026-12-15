@@ -13,6 +13,7 @@ import type {
   HighPainadAlert,
   MediumGeminiOpinion,
   TriageTier,
+  VisionLevel,
 } from '../types/telemetry';
 
 /**
@@ -198,6 +199,7 @@ const VALID_POSTURES = new Set<PostureLabel>([
 ]);
 const VALID_CAMERA_MODES = new Set<CameraMode>(['cctv_vision_only', 'webcam_with_mic']);
 const VALID_STIMULUS_RESULTS = new Set<StimulusResult>(['PENDING', 'RESPONDED', 'NO_RESPONSE']);
+const VALID_VISION_LEVELS = new Set<VisionLevel>(['none', 'mild', 'moderate', 'severe', 'critical']);
 
 /**
  * Validates the optional V2 fields. Returns only the fields that were sent (so V1 payloads
@@ -278,6 +280,22 @@ function validateV2Fields(obj: Record<string, unknown>): Partial<EdgeSignalPaylo
   if (obj.breathing_detected !== undefined && obj.breathing_detected !== null) {
     if (typeof obj.breathing_detected !== 'boolean') return 'breathing_detected must be true or false.';
     out.breathing_detected = obj.breathing_detected;
+  }
+  for (const key of ['extreme_motion_sec', 'multi_cue_sec'] as const) {
+    const v = obj[key];
+    if (v !== undefined && v !== null) {
+      if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 86400) {
+        return `${key} must be between 0 and 86400 seconds.`;
+      }
+      out[key] = Number(v.toFixed(1));
+    }
+  }
+  if (obj.vision_level !== undefined && obj.vision_level !== null) {
+    const level = typeof obj.vision_level === 'string' ? obj.vision_level.trim().toLowerCase() : '';
+    if (VALID_VISION_LEVELS.has(level as VisionLevel)) out.vision_level = level as VisionLevel;
+  }
+  if (typeof obj.vision_summary === 'string' && obj.vision_summary.trim()) {
+    out.vision_summary = obj.vision_summary.trim().slice(0, 200);
   }
   if (obj.bed_id !== undefined) {
     if (typeof obj.bed_id !== 'string' || obj.bed_id.trim().length === 0) {
@@ -494,6 +512,9 @@ function describeV2Evidence(signal: EdgeSignalPayload): string[] {
   } else if (signal.posture_anomaly === 'EDGE_OF_BED' || signal.posture_anomaly === 'SITTING_UP') {
     out.push('Posture: Sitting up at the bed edge');
   }
+  if (signal.vision_level && signal.vision_level !== 'none' && signal.vision_level !== 'mild') {
+    out.push(`AI vision (${signal.vision_level}): ${signal.vision_summary ?? 'distress visible'}`);
+  }
   if (typeof signal.respiration_bpm === 'number' && (signal.breathing_confidence ?? 1) >= 0.5) {
     out.push(`Breathing motion: ~${Math.round(signal.respiration_bpm)}/min`);
   } else if (signal.breathing_detected === false) {
@@ -572,9 +593,11 @@ export function classifyEdgeSignal(
 
   // Spec V2: velocity > critical threshold sustained >= 10s is CRITICAL on its own. Audio is NOT required,
   // so mic-less CCTV feeds (audio_pitch_hz = 0) can still reach the emergency tier.
+  // Its own timer when the sensor provides one: a single spike after 10 s of mild
+  // cues is not "10 s of extreme agitation" (live test: false CRITICALs at a desk).
+  const extremeSec = signal.extreme_motion_sec ?? signal.duration_sec;
   const isCritical =
-    signal.movement_velocity > critMove &&
-    signal.duration_sec >= CLINICAL_THRESHOLDS.criticalDurationSec;
+    signal.movement_velocity > critMove && extremeSec >= CLINICAL_THRESHOLDS.criticalDurationSec;
 
   if (isCritical) {
     const withAudio = signal.audio_pitch_hz >= CLINICAL_THRESHOLDS.criticalAudioPitchHz;
@@ -591,26 +614,38 @@ export function classifyEdgeSignal(
     };
   }
 
+  // AI vision second opinion (confirmed on 2 frames by the sensor): raises the floor,
+  // never lowers a tier and never makes CRITICAL by itself (that needs the patient to
+  // fail the Active Stimulus Check, or a fall).
+  const visionFloor: TriageTier | null =
+    signal.vision_level === 'severe' || signal.vision_level === 'critical'
+      ? 'HIGH'
+      : signal.vision_level === 'moderate'
+        ? 'MEDIUM'
+        : null;
+
   const highCueCount = [
     signal.grimace_score >= highGrimace,
     signal.movement_velocity >= highMove,
     signal.audio_pitch_hz >= CLINICAL_THRESHOLDS.highAudioPitchHz,
   ].filter(Boolean).length;
 
+  const multiCueSec = signal.multi_cue_sec ?? signal.duration_sec;
   const isHigh =
-    (highCueCount >= 2 && signal.duration_sec >= CLINICAL_THRESHOLDS.highDurationSec) ||
+    (highCueCount >= 2 && multiCueSec >= CLINICAL_THRESHOLDS.highDurationSec) ||
     (signal.grimace_score >= 0.8 &&
       (signal.movement_velocity >= medMove ||
         signal.audio_pitch_hz >= CLINICAL_THRESHOLDS.mediumAudioPitchHz) &&
       signal.duration_sec >= CLINICAL_THRESHOLDS.criticalDurationSec);
 
-  if (isHigh) {
+  if (isHigh || visionFloor === 'HIGH') {
     return {
       tier: 'HIGH',
-      discomfortIndex,
-      triggeredSignals,
-      summaryReason:
-        'Multi-signal discomfort detected across facial, movement, and/or acoustic channels. Escalating for PAINAD clinical alert.',
+      discomfortIndex: Math.max(discomfortIndex, isHigh ? 0 : 70),
+      triggeredSignals: isHigh ? triggeredSignals : [...describeV2Evidence(signal), ...triggeredSignals],
+      summaryReason: isHigh
+        ? 'Multi-signal discomfort detected across facial, movement, and/or acoustic channels. Escalating for PAINAD clinical alert.'
+        : `AI vision sees ${signal.vision_level} distress: ${signal.vision_summary ?? 'check the patient'}`,
       classifierSource: 'local-rules-v1',
       requiresGemini: true,
       bypassCloudLatency: false,
@@ -618,6 +653,7 @@ export function classifyEdgeSignal(
   }
 
   const isMedium =
+    visionFloor === 'MEDIUM' ||
     signal.grimace_score >= medGrimace ||
     signal.movement_velocity >= medMove ||
     signal.audio_pitch_hz >= CLINICAL_THRESHOLDS.mediumAudioPitchHz ||
@@ -626,8 +662,8 @@ export function classifyEdgeSignal(
   if (isMedium) {
     return {
       tier: 'MEDIUM',
-      discomfortIndex,
-      triggeredSignals,
+      discomfortIndex: Math.max(discomfortIndex, visionFloor === 'MEDIUM' ? 50 : 0),
+      triggeredSignals: visionFloor ? [...describeV2Evidence(signal), ...triggeredSignals] : triggeredSignals,
       summaryReason:
         'Ambiguous or moderate discomfort indicators detected. Requesting Gemini clinical verification.',
       classifierSource: 'local-rules-v1',
@@ -959,16 +995,61 @@ export function setClassifierAdapter(adapter: TriageClassifierAdapter): void {
   activeClassifierAdapter = adapter;
 }
 
+const TIER_ORDER: TriageTier[] = ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'];
+const ADAPTION_REUSE_MS = 5000;
+let lastAdaptionOpinion: { at: number; tier: TriageTier } | null = null;
+
+/**
+ * Local rules DECIDE the tier. The Adaption model is only a second opinion:
+ *  - it is asked only when the rules already see something (MEDIUM/HIGH), at most
+ *    once every 5 s (not on every 2 Hz frame);
+ *  - it may raise MEDIUM to HIGH, never lower a tier, never declare CRITICAL.
+ * Before this, the model's answer REPLACED the rules on every frame: tested live
+ * (15 Dec) it called a strong 15 s grimace "LOW" and the extreme-distress demo reading
+ * only "HIGH", while slow replies fell back to the rules - so the dashboard flipped
+ * between "fine" and "critical" for the same patient.
+ */
 export async function runClassifier(
   signal: EdgeSignalPayload,
   thresholds?: Partial<AdaptiveThresholds>
 ): Promise<ClassifierResult> {
-  // The Adaption model was trained on the 4 V1 numbers only. Labelled V2 events
-  // (BED_FALL, SILENT_SLUMP, AGITATION, UNRESPONSIVE) are decided locally so a model
-  // that cannot see them can never downgrade an emergency.
-  const eventResult = classifyAnomalyEvent(signal);
-  if (eventResult) return eventResult;
-  return activeClassifierAdapter.classify(signal, thresholds);
+  const local = classifyEdgeSignal(signal, thresholds);
+  if (local.tier === 'LOW' || local.tier === 'CRITICAL' || local.anomalyType) return local;
+  if (activeClassifierAdapter.name !== 'adaption-api') return local;
+
+  let opinion: TriageTier | null = null;
+  const now = Date.now();
+  if (lastAdaptionOpinion && now - lastAdaptionOpinion.at < ADAPTION_REUSE_MS) {
+    opinion = lastAdaptionOpinion.tier;
+  } else {
+    try {
+      const model = await activeClassifierAdapter.classify(signal, thresholds);
+      if (model.classifierSource === 'adaption-api') {
+        opinion = model.tier;
+        lastAdaptionOpinion = { at: now, tier: model.tier };
+      }
+    } catch {
+      opinion = null;
+    }
+  }
+  if (opinion === 'HIGH' && local.tier === 'MEDIUM') {
+    return {
+      ...local,
+      tier: 'HIGH',
+      classifierSource: 'adaption-api',
+      summaryReason: `${local.summaryReason} Adaption model raised this to HIGH.`,
+    };
+  }
+  return opinion ? { ...local, classifierSource: 'adaption-api' } : local;
+}
+
+/** Test hook: forget the cached Adaption opinion. */
+export function resetAdaptionOpinionCache(): void {
+  lastAdaptionOpinion = null;
+}
+
+export function tierRank(tier: TriageTier): number {
+  return TIER_ORDER.indexOf(tier);
 }
 
 export interface GeminiTriageApiResponse {

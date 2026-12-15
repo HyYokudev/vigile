@@ -27,6 +27,7 @@ import {
 } from './services/triageService';
 import type { AdaptiveThresholds } from './services/mediaTelemetryService';
 import { criticalAlarm, playVoiceAlert, stopVoiceAlert } from './services/voiceService';
+import { nurseAlertClips, nurseAlertFor, nurseAlertText } from './services/voiceBank';
 import type {
   EdgeSignalPayload,
   QuietLowLogEntry,
@@ -37,6 +38,7 @@ import type {
 } from './types/telemetry';
 
 const VOICE_PREF_STORAGE_KEY = 'neuropulse_voice_alerts_enabled';
+const VISION_PREF_STORAGE_KEY = 'vigile_ai_vision_enabled';
 const LIVE_SENSOR_ESCALATION_COOLDOWN_MS = 9000;
 
 const INITIAL_BASELINE_SIGNAL: EdgeSignalPayload = {
@@ -113,6 +115,25 @@ export default function App() {
     }
   });
 
+  const [visionEnabled, setVisionEnabled] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(VISION_PREF_STORAGE_KEY) !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const handleToggleVision = useCallback(() => {
+    setVisionEnabled((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(VISION_PREF_STORAGE_KEY, String(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
     return subscribeRemoteConfig((next) => {
       setRemoteConfig(next);
@@ -150,6 +171,11 @@ export default function App() {
   const lastQuietLogRef = useRef<number>(0);
 
   const activeBedLabelRef = useRef<string>(`${remoteConfig.bedId} · NON-VERBAL PATIENT`);
+  // The CRITICAL alarm that is ringing and not yet acknowledged (one card per event,
+  // not a new card every 9 s while the same emergency continues).
+  const openCriticalRef = useRef<{ id: string; key: string } | null>(null);
+  // Same for HIGH: the same situation is announced once, then again after 60 s.
+  const lastHighRef = useRef<{ key: string; at: number } | null>(null);
 
   const handleToggleVoice = useCallback(() => {
     setVoiceEnabled((prev) => {
@@ -245,6 +271,11 @@ export default function App() {
 
       // TIER 4: CRITICAL — Bypass cloud latency immediately!
       if (classification.tier === 'CRITICAL') {
+        const criticalKey = `${targetBedId}|${classification.anomalyType ?? 'CRITICAL'}`;
+        if (isContinuousStream && openCriticalRef.current?.key === criticalKey) {
+          return; // this emergency is already ringing; wait for the nurse
+        }
+        openCriticalRef.current = { id: alertId, key: criticalKey };
         const criticalAlert: TriageAlert = {
           id: alertId,
           timestamp: nowIso,
@@ -265,6 +296,13 @@ export default function App() {
         if (voiceEnabledRef.current) {
           criticalAlarm.start();
           setAlarmAudible(true);
+          // Human voice over the alarm: "Bed 4. Urgent… the patient isn't responding…"
+          const line = nurseAlertFor('CRITICAL', classification.anomalyType, classification.triggeredSignals);
+          if (line) {
+            void playVoiceAlert(nurseAlertText(targetBedId, line), true, {
+              clips: nurseAlertClips(targetBedId, line),
+            });
+          }
         }
 
         // Log event with Gemini in the background without blocking local alarm
@@ -306,6 +344,22 @@ export default function App() {
       }
 
       // TIER 2 (MEDIUM) & TIER 3 (HIGH) — Insert verifying card, then invoke Gemini API
+      let spokeHigh: Promise<{ played: boolean; provider: TriageAlert['voiceProvider'] }> | null = null;
+      if (classification.tier === 'HIGH') {
+        const highKey = `${targetBedId}|${classification.anomalyType ?? classification.summaryReason.slice(0, 40)}`;
+        const last = lastHighRef.current;
+        if (isContinuousStream && last && last.key === highKey && nowMs - last.at < 60_000) {
+          return; // already announced this situation in the last minute
+        }
+        lastHighRef.current = { key: highKey, at: nowMs };
+        // Speak at once in the recorded human voice; Gemini's wording goes on the card.
+        const line = nurseAlertFor('HIGH', classification.anomalyType, classification.triggeredSignals);
+        if (line) {
+          spokeHigh = playVoiceAlert(nurseAlertText(targetBedId, line), voiceEnabledRef.current, {
+            clips: nurseAlertClips(targetBedId, line),
+          }).then((r) => ({ played: r.played, provider: r.provider }));
+        }
+      }
       const pendingAlert: TriageAlert = {
         id: alertId,
         timestamp: nowIso,
@@ -333,11 +387,12 @@ export default function App() {
         let voiceProvider: TriageAlert['voiceProvider'] = 'none';
         let voicePlayed = false;
 
-        if (classification.tier === 'HIGH' && result.highAlert?.voiceSummary) {
-          const playback = await playVoiceAlert(
-            result.highAlert.voiceSummary,
-            voiceEnabledRef.current
-          );
+        if (spokeHigh) {
+          const playback = await spokeHigh;
+          voicePlayed = playback.played;
+          voiceProvider = playback.provider;
+        } else if (classification.tier === 'HIGH' && result.highAlert?.voiceSummary) {
+          const playback = await playVoiceAlert(result.highAlert.voiceSummary, voiceEnabledRef.current);
           voicePlayed = playback.played;
           voiceProvider = playback.provider;
         }
@@ -382,10 +437,13 @@ export default function App() {
       },
       [ingestEdgeSignal]
     ),
-    // Face monitor speaks to the patient (calibration, pain check-in) via ElevenLabs,
-    // only when Voice Alerts are on.
+    // Face monitor speaks to the patient (calibration, pain check-in, "can you hear
+    // me?") in the recorded ElevenLabs voice, only when Voice Alerts are on.
     voiceEnabled,
+    visionEnabled,
   });
+  const acknowledgePatientRef = useRef(sensors.acknowledgePatient);
+  acknowledgePatientRef.current = sensors.acknowledgePatient;
   sensorsAdaptiveThresholdsRef.current = sensors.cameraActive
     ? sensors.adaptiveThresholds
     : undefined;
@@ -461,6 +519,10 @@ export default function App() {
       }
       return prevActive;
     });
+    if (openCriticalRef.current?.id === alertId) openCriticalRef.current = null;
+    // The nurse has seen the patient: clear the camera's latched "unresponsive"/"fall".
+    acknowledgePatientRef.current();
+    stopVoiceAlert();
   }, []);
 
   const handleSilenceAlarm = useCallback(() => {
@@ -663,6 +725,8 @@ export default function App() {
           remoteMicRms={remoteFeeds.remoteMicRms}
           onOpenFeedModal={handleOpenFeedModal}
           onSwitchToLocal={remoteFeeds.selectLocalSource}
+          visionEnabled={visionEnabled}
+          onToggleVision={handleToggleVision}
         />
 
         {/* Row 2: Clinical Intelligence Workspace (Timeline + Alert & Triage Feed) */}

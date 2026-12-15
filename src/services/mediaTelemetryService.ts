@@ -11,7 +11,14 @@
  */
 
 import { CLINICAL_THRESHOLDS } from './triageService';
-import { FacePainEstimator, type FaceEvent, type FaceObservation, type FaceStatus } from './faceMetrics';
+import { FacePainEstimator, type Blendshapes, type FaceEvent, type FaceObservation, type FaceStatus } from './faceMetrics';
+import { PoseTracker, type PosePoint, type PoseStatus } from './poseMetrics';
+import {
+  ResponsivenessMonitor,
+  type ResponsivenessEvent,
+  type ResponsivenessStatus,
+} from './responsiveness';
+import type { EdgeSignalPayload, VisionLevel } from '../types/telemetry';
 
 export interface AudioFrameMetrics {
   pitchHz: number;
@@ -305,15 +312,41 @@ export class AdaptiveBaselineTracker {
  */
 export type FaceSource = 'landmarks' | 'edge-heuristic';
 
+/** AI vision opinion on a still frame, as the dashboard receives it from /api/vision/assess. */
+export interface VisionOpinion {
+  level: VisionLevel;
+  summary: string;
+  appearsUnresponsive: boolean;
+  painExpression: boolean;
+  personVisible: boolean;
+  provider?: string;
+}
+
+export interface VisionState {
+  latest: (VisionOpinion & { at: number }) | null;
+  /** Level confirmed by two frames in a row (the lower of the two), while fresh. */
+  confirmed: VisionLevel | null;
+}
+
+const VISION_FRESH_SEC = 25;
+const LEVEL_RANK: Record<VisionLevel, number> = { none: 0, mild: 1, moderate: 2, severe: 3, critical: 4 };
+
 export class LiveSignalProcessor {
   readonly tracker: AdaptiveBaselineTracker;
   /** Facial pain from MediaPipe blendshapes (preferred over the edge heuristic). */
   readonly face = new FacePainEstimator();
+  /** Body posture, limb motion and falls from MediaPipe Pose. */
+  readonly pose = new PoseTracker();
+  /** Signs of life -> Active Stimulus Check -> unresponsive (silent emergency). */
+  readonly responsiveness: ResponsivenessMonitor;
   private landmarkFreshFrames = 0;
+  private poseFreshFrames = 0;
+  private lastBlendshapes: Blendshapes | null = null;
   faceSource: FaceSource = 'edge-heuristic';
 
-  constructor(options: { adaptive?: boolean } = {}) {
+  constructor(options: { adaptive?: boolean; stillTriggerSec?: number } = {}) {
     this.tracker = new AdaptiveBaselineTracker({ enabled: options.adaptive ?? true });
+    this.responsiveness = new ResponsivenessMonitor({ triggerSec: options.stillTriggerSec ?? 15 });
   }
 
   private baselineEdge: number | null = null;
@@ -322,6 +355,13 @@ export class LiveSignalProcessor {
   private smoothedMovement = 0.07;
   private smoothedPitch = 105;
   private sustained = 0;
+  /** Own timers (see EdgeSignalPayload.extreme_motion_sec / multi_cue_sec). */
+  private extremeMotionSec = 0;
+  private multiCueSec = 0;
+  /** Movement above the MEDIUM line; decays slowly so restless BURSTS add up. */
+  private restlessSec = 0;
+  private vision: { history: (VisionOpinion & { at: number })[] } = { history: [] };
+  private clockSec = 0;
   calibrated = false;
 
   /** One camera frame: raw motion, facial edge energy and ROI flux. Returns the grimace used. */
@@ -329,14 +369,16 @@ export class LiveSignalProcessor {
     v: { movementVelocity: number; rawEdgeEnergy: number; roiFlux: number; motionBands?: number[] },
     nowSec?: number
   ): number {
+    if (nowSec !== undefined) this.clockSec = nowSec;
     const edgeGrimace = grimaceFromEdge(v.rawEdgeEnergy, v.roiFlux, this.tracker.faceReference() ?? this.baselineEdge);
-    // Prefer the landmark-based pain score whenever the face monitor is running and
-    // calibrated (it reads expression, not motion); otherwise the old edge heuristic.
+    // While the face monitor (MediaPipe) is running, ITS score is used - it reads the
+    // expression, not motion, from the first frame. The edge heuristic is only the
+    // fallback for devices that cannot run MediaPipe.
     const faceStatus = this.face.status();
-    const useLandmarks = this.landmarkFreshFrames > 0 && faceStatus.calibrated && faceStatus.grimace !== null;
+    const useLandmarks = this.landmarkFreshFrames > 0;
     if (this.landmarkFreshFrames > 0) this.landmarkFreshFrames--;
     this.faceSource = useLandmarks ? 'landmarks' : 'edge-heuristic';
-    const grimace = useLandmarks ? (faceStatus.grimace as number) : edgeGrimace;
+    const grimace = useLandmarks ? (faceStatus.grimace ?? 0) : edgeGrimace;
     this.latestRawEdge = v.rawEdgeEnergy;
     if (this.baselineEdge === null && v.rawEdgeEnergy > 3) {
       this.baselineEdge = v.rawEdgeEnergy;
@@ -354,18 +396,78 @@ export class LiveSignalProcessor {
   /**
    * One face-landmark frame (from faceLandmarker.detectFace). Returns events for the
    * dashboard to act on: calibration-started (speak the "relax your face" prompt),
-   * calibration-done, sustained-pain (speak the check-in).
+   * calibration-done, sustained-pain (speak the check-in), new-face.
    */
   processFace(obs: FaceObservation, nowSec: number): FaceEvent[] {
+    this.clockSec = nowSec;
     this.landmarkFreshFrames = 5;
+    this.lastBlendshapes = obs.blendshapes;
     return this.face.update(obs, nowSec, {
       bodyMoving: this.smoothedMovement >= 0.25,
       episodeActive: this.sustained > 0,
     });
   }
 
+  /** One pose frame. Returns true the moment a fall is confirmed. */
+  processPose(points: PosePoint[] | null, nowSec: number, aspect = 4 / 3): boolean {
+    this.clockSec = nowSec;
+    this.poseFreshFrames = 5;
+    return this.pose.update(points, nowSec, aspect).fall;
+  }
+
+  /**
+   * Signs-of-life check, once per tick after face/pose. Events: check-started (speak
+   * the stimulus prompt), responded, no-response (CRITICAL), recovered.
+   */
+  updateLife(nowSec: number): ResponsivenessEvent[] {
+    this.clockSec = nowSec;
+    const faceFresh = this.landmarkFreshFrames > 0 || this.poseFreshFrames > 0;
+    if (!faceFresh) return []; // no MediaPipe running: cannot judge signs of life
+    const poseFresh = this.poseFreshFrames > 0;
+    if (this.poseFreshFrames > 0) this.poseFreshFrames--;
+    const ps = this.pose.status();
+    return this.responsiveness.update({
+      t: nowSec,
+      blendshapes: this.landmarkFreshFrames > 0 ? this.lastBlendshapes : null,
+      poseVisible: poseFresh && ps.visible,
+      poseMotion: poseFresh && ps.visible ? ps.limbMotion : null,
+      bodyMotion: this.smoothedMovement,
+    });
+  }
+
+  /**
+   * AI vision opinion on a still frame. Returns a reason when the patient should be
+   * checked now (vision sees a possible emergency).
+   */
+  processVisionOpinion(op: VisionOpinion, nowSec: number): { requestCheck: string | null } {
+    this.clockSec = nowSec;
+    this.vision.history.push({ ...op, at: nowSec });
+    this.vision.history = this.vision.history.filter((h) => nowSec - h.at <= VISION_FRESH_SEC).slice(-3);
+    const urgent = op.personVisible && (op.appearsUnresponsive || op.level === 'critical' || op.level === 'severe');
+    return { requestCheck: urgent ? `AI vision: ${op.summary}` : null };
+  }
+
+  visionState(nowSec = this.clockSec): VisionState {
+    const fresh = this.vision.history.filter((h) => nowSec - h.at <= VISION_FRESH_SEC && h.personVisible);
+    const latest = this.vision.history[this.vision.history.length - 1] ?? null;
+    let confirmed: VisionLevel | null = null;
+    if (fresh.length >= 2) {
+      const [a, b] = fresh.slice(-2);
+      confirmed = LEVEL_RANK[a.level] <= LEVEL_RANK[b.level] ? a.level : b.level;
+    }
+    return { latest, confirmed };
+  }
+
   faceStatus(): FaceStatus & { source: FaceSource } {
     return { ...this.face.status(), source: this.faceSource };
+  }
+
+  poseStatus(): PoseStatus {
+    return this.pose.status();
+  }
+
+  lifeStatus(): ResponsivenessStatus {
+    return this.responsiveness.status();
   }
 
   processAudio(m: AudioFrameMetrics, nowSec?: number): void {
@@ -386,7 +488,7 @@ export class LiveSignalProcessor {
     dtSec: number,
     active: { camera: boolean; mic: boolean }
   ): {
-    payload: { grimace_score: number; movement_velocity: number; audio_pitch_hz: number; duration_sec: number };
+    payload: EdgeSignalPayload;
     thresholds: AdaptiveThresholds;
   } {
     const grimace = active.camera ? Number(this.smoothedGrimace.toFixed(2)) : 0.11;
@@ -399,10 +501,72 @@ export class LiveSignalProcessor {
       dtSec,
       thresholds
     );
-    return {
-      payload: { grimace_score: grimace, movement_velocity: movement, audio_pitch_hz: pitch, duration_sec: this.sustained },
-      thresholds,
+    const dt = Math.max(0, dtSec);
+    // Own timers: rise while the condition holds, fall fast when it stops.
+    this.extremeMotionSec =
+      movement > thresholds.criticalMovementVelocity
+        ? this.extremeMotionSec + dt
+        : Math.max(0, this.extremeMotionSec - 2 * dt);
+    const highCues = [
+      grimace >= thresholds.highGrimaceScore,
+      movement >= thresholds.highMovementVelocity,
+      pitch >= CLINICAL_THRESHOLDS.highAudioPitchHz,
+    ].filter(Boolean).length;
+    this.multiCueSec = highCues >= 2 ? this.multiCueSec + dt : Math.max(0, this.multiCueSec - 2 * dt);
+    this.restlessSec =
+      movement >= thresholds.mediumMovementVelocity
+        ? Math.min(30, this.restlessSec + dt)
+        : Math.max(0, this.restlessSec - 0.5 * dt);
+
+    const payload: EdgeSignalPayload = {
+      grimace_score: grimace,
+      movement_velocity: movement,
+      audio_pitch_hz: pitch,
+      duration_sec: this.sustained,
+      extreme_motion_sec: Number(this.extremeMotionSec.toFixed(1)),
+      multi_cue_sec: Number(this.multiCueSec.toFixed(1)),
     };
+    if (active.camera) {
+      payload.camera_mode = active.mic ? 'webcam_with_mic' : 'cctv_vision_only';
+      const life = this.responsiveness.status();
+      const pose = this.pose.status();
+      if (pose.fallDetected) {
+        payload.anomaly_type = 'BED_FALL';
+        payload.vertical_drop = 0.25;
+        payload.in_bed_zone = false;
+        if (pose.posture === 'LYING') payload.posture_anomaly = 'LYING_ON_FLOOR';
+      } else if (life.phase === 'unresponsive') {
+        payload.anomaly_type = 'UNRESPONSIVE';
+        payload.stimulus_result = 'NO_RESPONSE';
+        payload.stillness_sec = life.secondsWithoutSign;
+      } else {
+        // A one-off movement spike (gesturing, turning to talk) is labelled NORMAL so the
+        // rules log it quietly; restlessness that keeps coming back (bursts add up in
+        // restlessSec) is not, and alerts as before. Face and voice cues always count.
+        if (movement >= thresholds.mediumMovementVelocity && this.restlessSec < 1.5) payload.anomaly_type = 'NORMAL';
+        if (life.phase === 'checking') {
+          payload.stimulus_result = 'PENDING';
+          payload.stillness_sec = life.secondsWithoutSign;
+        }
+      }
+      const vision = this.visionState();
+      if (vision.confirmed && vision.confirmed !== 'none' && vision.latest) {
+        payload.vision_level = vision.confirmed;
+        payload.vision_summary = vision.latest.summary;
+      }
+    }
+    return { payload, thresholds };
+  }
+
+  /** A nurse checked the patient: clear latched alarms (unresponsive, fall). */
+  acknowledge(nowSec = this.clockSec): void {
+    this.responsiveness.acknowledge(nowSec);
+    this.pose.clearFall();
+    this.vision.history = [];
+    this.sustained = 0;
+    this.extremeMotionSec = 0;
+    this.multiCueSec = 0;
+    this.restlessSec = 0;
   }
 
   calibrateNeutralFace(): boolean {
@@ -419,21 +583,27 @@ export class LiveSignalProcessor {
 
   resetDuration(): void {
     this.sustained = 0;
+    this.extremeMotionSec = 0;
+    this.multiCueSec = 0;
   }
 
   resetCamera(): void {
     this.baselineEdge = null;
     this.calibrated = false;
     this.face.recalibrate();
+    this.pose.reset();
+    this.responsiveness.reset();
+    this.vision.history = [];
     this.landmarkFreshFrames = 0;
+    this.poseFreshFrames = 0;
+    this.lastBlendshapes = null;
+    this.extremeMotionSec = 0;
+    this.multiCueSec = 0;
   }
 
   reset(): void {
     this.tracker.reset();
-    this.face.recalibrate();
-    this.landmarkFreshFrames = 0;
-    this.baselineEdge = null;
-    this.calibrated = false;
+    this.resetCamera();
     this.sustained = 0;
   }
 }
