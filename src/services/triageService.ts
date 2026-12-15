@@ -454,6 +454,27 @@ export function classifyEdgeSignal(signal: EdgeSignalPayload): ClassifierResult 
     return eventResult;
   }
 
+  // A V2 sensor that explicitly says NORMAL has already judged the posture. A brief
+  // movement spike (rolling over, the instant of a fall before stillness confirms it)
+  // must not become a MEDIUM alert + Gemini call on its own; it has to be sustained.
+  // Face and voice cues, and the CRITICAL rule below, are unaffected.
+  if (
+    signal.anomaly_type === 'NORMAL' &&
+    signal.duration_sec < CLINICAL_THRESHOLDS.mediumDurationSec &&
+    signal.grimace_score < CLINICAL_THRESHOLDS.mediumGrimaceScore &&
+    signal.audio_pitch_hz < CLINICAL_THRESHOLDS.mediumAudioPitchHz
+  ) {
+    return {
+      tier: 'LOW',
+      discomfortIndex,
+      triggeredSignals: [],
+      summaryReason: 'Brief movement with normal posture (sensor-labelled NORMAL). Logged quietly.',
+      classifierSource: 'local-rules-v1',
+      requiresGemini: false,
+      bypassCloudLatency: false,
+    };
+  }
+
   // Spec V2: velocity > 0.85 sustained >= 10s is CRITICAL on its own. Audio is NOT required,
   // so mic-less CCTV feeds (audio_pitch_hz = 0) can still reach the emergency tier.
   const isCritical =

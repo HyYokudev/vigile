@@ -14,3 +14,5 @@ release/
 
 # Pipeline runtime data (voice clip cache, siren wav)
 .vigile-data/
+edge/.venv/
+__pycache__/

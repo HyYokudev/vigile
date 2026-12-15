@@ -545,6 +545,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--replay", default=None, help="Replay readings from a recorded JSONL file.")
     parser.add_argument("--speed", type=float, default=1.0, help="Replay speed multiplier (default 1.0).")
     parser.add_argument("--loop", action="store_true", help="Loop replay continuously.")
+    parser.add_argument(
+        "--slump-on-stillness",
+        action="store_true",
+        help="Treat ANY 10 s of stillness in bed as SILENT_SLUMP (no head drop needed). "
+        "Easier to demo; off by default to match the spec.",
+    )
     return parser.parse_args(argv)
 
 
@@ -578,7 +584,10 @@ def main(argv: list[str] | None = None) -> int:
         tracker = MediaPipePoseTracker(args.model)
         engine = VisionAnomalyEngine(
             bed_box=bed_box,
-            config=EngineConfig(camera_mode=args.camera_mode),
+            config=EngineConfig(
+                camera_mode=args.camera_mode,
+                stillness_in_bed_triggers_slump=args.slump_on_stillness,
+            ),
         )
         grimace_estimator = FacialGrimaceEstimator()
         drawer = InteractiveBedDrawer(engine)

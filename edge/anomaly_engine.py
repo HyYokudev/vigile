@@ -117,7 +117,10 @@ class EngineConfig:
     guarding_both_elbow_deg: float = 85.0
     guarding_torso_ratio: float = 0.65
     guarding_max_velocity: float = 0.15
-    stillness_in_bed_triggers_slump: bool = True
+    # Spec V2: SILENT_SLUMP needs a sudden head drop first. True makes ANY 10 s of
+    # stillness in bed a slump (easier to demo, but a Stimulus Check every ~30 s on
+    # a calmly resting patient). Turn on with edge_monitor --slump-on-stillness.
+    stillness_in_bed_triggers_slump: bool = False
     camera_mode: str = "cctv_vision_only"
     custom_landmark_mode: bool = False
 
@@ -516,6 +519,13 @@ class VisionAnomalyEngine:
                 self._event_start_ts = timestamp_sec
             duration_sec = round(max(0.0, timestamp_sec - self._event_start_ts), 1)
 
+        # Agitation is labelled only after 8 s of thrashing; report the WHOLE sustained
+        # time so the pipeline's "velocity > 0.85 for >= 10 s -> CRITICAL" rule fires at
+        # 10 s of thrashing, not 8 + 10 = 18 s.
+        if anomaly_type == "AGITATION":
+            sustained = max(self._agitation_sec, self._high_z_sec)
+            duration_sec = round(max(duration_sec, sustained), 1)
+
         return TelemetryFrame(
             timestamp=_iso_utc(timestamp_sec),
             status="OK",
@@ -562,14 +572,44 @@ class VisionAnomalyEngine:
         self._prev_midpoint = None
         self._last_valid_ts = None
 
+        # A patient who just fell out of the bed box very often drops out of view
+        # (behind the bed, below the frame). Losing the pose right after a drop is
+        # NOT "walked away": keep counting stillness so BED_FALL still fires.
+        fall_latched = (
+            not self._last_in_bed_zone
+            and self._recent_drop_ts is not None
+            and (timestamp_sec - self._recent_drop_ts) <= self.config.bed_fall_latch_sec
+            + self.config.bed_fall_stillness_sec
+        )
+
         # Irfan Extra #1: if pose lost inside bed box, keep stillness_sec counting
-        if self._last_in_bed_zone:
+        if self._last_in_bed_zone or fall_latched:
             self._stillness_sec += dt
         else:
             self._stillness_sec = 0.0
+            self._recent_drop_ts = None
 
-        self._active_event_key = None
-        self._event_start_ts = None
+        posture_anomaly, anomaly_type = "NORMAL", "NORMAL"
+        if fall_latched:
+            posture_anomaly = "BED_EXIT"
+            if self._stillness_sec >= self.config.bed_fall_stillness_sec:
+                anomaly_type = "BED_FALL"
+        elif self._last_in_bed_zone and self._stillness_sec >= self.config.slump_stillness_sec and (
+            self._slump_latched_in_bed or self.config.stillness_in_bed_triggers_slump
+        ):
+            # Slumped under a blanket / face turned away: the slump is still a slump.
+            posture_anomaly, anomaly_type = "SLUMP", "SILENT_SLUMP"
+
+        if anomaly_type == "NORMAL":
+            self._active_event_key = None
+            self._event_start_ts = None
+            duration_sec = 0.0
+        else:
+            event_key = f"{anomaly_type}:{posture_anomaly}"
+            if self._active_event_key != event_key or self._event_start_ts is None:
+                self._active_event_key = event_key
+                self._event_start_ts = timestamp_sec
+            duration_sec = round(max(0.0, timestamp_sec - self._event_start_ts), 1)
 
         mode = self._last_detection_mode
         grimace = 0.0 if mode == "FACIAL" else None
@@ -581,13 +621,13 @@ class VisionAnomalyEngine:
             camera_mode=self.config.camera_mode,
             movement_velocity=0.0,
             velocity_z_score=0.0,
-            posture_anomaly="NORMAL",
-            anomaly_type="NORMAL",
+            posture_anomaly=posture_anomaly,
+            anomaly_type=anomaly_type,
             grimace_score=grimace,
             vertical_drop=0.0,
             in_bed_zone=self._last_in_bed_zone,
             stillness_sec=round(self._stillness_sec, 1),
-            duration_sec=0.0,
+            duration_sec=duration_sec,
             audio_pitch_hz=int(audio_pitch_hz),
             avg_visibility=round(avg_vis, 3),
             shoulder_midpoint=None,

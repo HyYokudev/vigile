@@ -241,6 +241,93 @@ class VisionAnomalyEngineTests(unittest.TestCase):
         self.assertEqual(res.posture_anomaly, "RESTRICTED_GUARDING")
         self.assertEqual(res.anomaly_type, "NORMAL")
 
+    def test_fall_out_of_view_still_becomes_bed_fall(self) -> None:
+        # Patient drops out of the bed box, then disappears from the frame (behind the bed).
+        engine = VisionAnomalyEngine(BedBox(0.20, 0.20, 0.80, 0.70), config=EngineConfig(smoothing_window=1))
+        t = 100.0
+        for _ in range(3):
+            engine.process(make_pose(mx=0.50, my=0.40), t)
+            t += 0.2
+        dropped = engine.process(make_pose(mx=0.50, my=0.82), t + 0.4)
+        self.assertGreater(dropped.vertical_drop, 0.25)
+        t += 0.4
+        res = None
+        for _ in range(14):  # 7 s of no pose at all
+            t += 0.5
+            res = engine.process(None, t)
+        assert res is not None
+        self.assertEqual(res.status, "SIGNAL_LOST")
+        self.assertFalse(res.in_bed_zone)
+        self.assertGreaterEqual(res.stillness_sec, 5.0)
+        self.assertEqual(res.anomaly_type, "BED_FALL")
+
+    def test_pose_lost_without_a_drop_is_not_a_fall(self) -> None:
+        # Someone simply walks out of the frame: no drop, so no BED_FALL.
+        engine = VisionAnomalyEngine(BedBox(0.20, 0.20, 0.80, 0.70), config=EngineConfig(smoothing_window=1))
+        t = 100.0
+        for x in (0.85, 0.88, 0.91):
+            engine.process(make_pose(mx=x, my=0.40), t)
+            t += 0.2
+        res = None
+        for _ in range(14):
+            t += 0.5
+            res = engine.process(None, t)
+        assert res is not None
+        self.assertEqual(res.anomaly_type, "NORMAL")
+        self.assertEqual(res.stillness_sec, 0.0)
+
+    def test_calm_stillness_in_bed_is_not_a_slump_by_default(self) -> None:
+        # Spec: SILENT_SLUMP needs a head drop. Lying calmly for 12 s is not one.
+        engine = VisionAnomalyEngine(BedBox(0.15, 0.20, 0.85, 0.88), config=EngineConfig(smoothing_window=1))
+        t = 100.0
+        res = None
+        for _ in range(26):
+            res = engine.process(make_pose(mx=0.50, my=0.45, nose_dy=-0.12), t)
+            t += 0.5
+        assert res is not None
+        self.assertGreaterEqual(res.stillness_sec, 10.0)
+        self.assertEqual(res.anomaly_type, "NORMAL")
+
+        # The demo switch restores the old behaviour.
+        demo = VisionAnomalyEngine(
+            BedBox(0.15, 0.20, 0.85, 0.88),
+            config=EngineConfig(smoothing_window=1, stillness_in_bed_triggers_slump=True),
+        )
+        t = 100.0
+        for _ in range(26):
+            res = demo.process(make_pose(mx=0.50, my=0.45, nose_dy=-0.12), t)
+            t += 0.5
+        self.assertEqual(res.anomaly_type, "SILENT_SLUMP")
+
+    def test_slump_under_blanket_still_reported(self) -> None:
+        engine = VisionAnomalyEngine(BedBox(0.15, 0.20, 0.85, 0.88), config=EngineConfig(smoothing_window=1))
+        t = 100.0
+        for _ in range(4):
+            engine.process(make_pose(mx=0.50, my=0.45, nose_dy=-0.12), t)
+            t += 0.25
+        engine.process(make_pose(mx=0.50, my=0.46, nose_dy=0.01), t)  # head drops
+        res = None
+        for _ in range(24):  # then the pose is lost (blanket) for 12 s
+            t += 0.5
+            res = engine.process(make_pose(vis=0.2), t)
+        assert res is not None
+        self.assertEqual(res.status, "SIGNAL_LOST")
+        self.assertEqual(res.anomaly_type, "SILENT_SLUMP")
+
+    def test_agitation_duration_counts_from_first_thrash(self) -> None:
+        engine = VisionAnomalyEngine(BedBox(0.10, 0.10, 0.90, 0.90), config=EngineConfig(smoothing_window=1))
+        t = 100.0
+        for _ in range(4):
+            engine.process(make_pose(mx=0.50, my=0.45), t)
+            t += 0.5
+        res = None
+        for i in range(55):  # 11 s of thrashing
+            t += 0.2
+            res = engine.process(make_pose(mx=0.35 if i % 2 == 0 else 0.65, my=0.45), t)
+        assert res is not None
+        self.assertEqual(res.anomaly_type, "AGITATION")
+        self.assertGreaterEqual(res.duration_sec, 10.0)  # pipeline CRITICAL needs >= 10 s
+
 
 class MediaPipeAndWebSocketIntegrationTests(unittest.TestCase):
     def test_mediapipe_pose_landmarker_loads_and_runs_above_10fps(self) -> None:

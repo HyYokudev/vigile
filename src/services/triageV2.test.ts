@@ -113,3 +113,14 @@ test('runClassifier decides labelled V2 events locally, never via the Adaption m
   assert.equal(result.tier, 'CRITICAL');
   assert.equal(result.classifierSource, 'local-rules-v1');
 });
+
+test('sensor-labelled NORMAL: a brief velocity spike stays LOW, a sustained one still escalates', () => {
+  const spike = classifyEdgeSignal({ ...QUIET, anomaly_type: 'NORMAL', movement_velocity: 0.95, duration_sec: 0 });
+  assert.equal(spike.tier, 'LOW');
+  const sustained = classifyEdgeSignal({ ...QUIET, anomaly_type: 'NORMAL', movement_velocity: 0.4, duration_sec: 6 });
+  assert.equal(sustained.tier, 'MEDIUM');
+  const extreme = classifyEdgeSignal({ ...QUIET, anomaly_type: 'NORMAL', movement_velocity: 0.9, duration_sec: 12 });
+  assert.equal(extreme.tier, 'CRITICAL');
+  // Unlabelled V1 senders keep the old behaviour.
+  assert.equal(classifyEdgeSignal({ ...QUIET, movement_velocity: 0.35 }).tier, 'MEDIUM');
+});
