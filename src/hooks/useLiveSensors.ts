@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  AdaptiveBaselineTracker,
   type AdaptiveThresholds,
+  LiveSignalProcessor,
   computeFrameMotionAndGrimace,
   detectPitchAutocorrelation,
   extractGrayscale,
-  updateSustainedDuration,
 } from '../services/mediaTelemetryService';
 import type { EdgeSignalPayload } from '../types/telemetry';
 
@@ -35,6 +34,8 @@ export interface LiveSensorsState {
   startBoth: () => Promise<void>;
   stopAll: () => void;
   calibrateNeutralFace: () => void;
+  /** Forget the learned room noise (e.g. after moving the camera). */
+  relearnRoom: () => void;
 }
 
 const PROCESS_WIDTH = 96;
@@ -79,25 +80,20 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
   const hiddenVideoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const prevGrayRef = useRef<Uint8Array | null>(null);
-  const baselineEdgeRef = useRef<number | null>(null);
-  const latestRawEdgeRef = useRef<number>(0);
-  const trackerRef = useRef<AdaptiveBaselineTracker | null>(null);
-  if (!trackerRef.current) {
-    trackerRef.current = new AdaptiveBaselineTracker();
+  // All per-tick signal processing (adaptive baselines, smoothing, sustained duration)
+  // lives in LiveSignalProcessor so it is unit-tested and simulated (adaptiveSim.ts).
+  const processorRef = useRef<LiveSignalProcessor | null>(null);
+  if (!processorRef.current) {
+    processorRef.current = new LiveSignalProcessor();
   }
   const [adaptiveThresholds, setAdaptiveThresholds] = useState<AdaptiveThresholds>(() =>
-    trackerRef.current!.getThresholds()
+    processorRef.current!.thresholds()
   );
 
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const audioBufferRef = useRef<Float32Array<ArrayBuffer> | null>(null);
 
-  // Smoothed signal state
-  const smoothedGrimaceRef = useRef(0.11);
-  const smoothedMovementRef = useRef(0.07);
-  const smoothedPitchRef = useRef(105);
-  const sustainedDurationRef = useRef(0);
   const lastEmitAtRef = useRef(0);
 
   const stopCamera = useCallback(() => {
@@ -110,10 +106,10 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
       hiddenVideoRef.current = null;
     }
     prevGrayRef.current = null;
-    baselineEdgeRef.current = null;
-    if (!micStreamRef.current && trackerRef.current) {
-      trackerRef.current.reset();
-      setAdaptiveThresholds(trackerRef.current.getThresholds());
+    if (processorRef.current) {
+      if (micStreamRef.current) processorRef.current.resetCamera();
+      else processorRef.current.reset();
+      setAdaptiveThresholds(processorRef.current.thresholds());
     }
     setIsCalibrated(false);
     setVideoStream(null);
@@ -172,7 +168,7 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
       hiddenVideoRef.current = videoEl;
       canvasRef.current = canvas;
       prevGrayRef.current = null;
-      baselineEdgeRef.current = null;
+      processorRef.current?.resetCamera();
       setIsCalibrated(false);
       setVideoStream(stream);
       setCameraActive(true);
@@ -196,7 +192,9 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
-          noiseSuppression: true,
+          // Off: browser noise suppression treats a long, steady moan like background
+          // noise and fades it out. The adaptive mic floor handles room noise instead.
+          noiseSuppression: false,
           autoGainControl: false,
         },
         video: false,
@@ -239,23 +237,25 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
   const stopAll = useCallback(() => {
     stopCamera();
     stopMic();
-    sustainedDurationRef.current = 0;
-    if (trackerRef.current) {
-      trackerRef.current.reset();
-      setAdaptiveThresholds(trackerRef.current.getThresholds());
+    if (processorRef.current) {
+      processorRef.current.reset();
+      setAdaptiveThresholds(processorRef.current.thresholds());
     }
   }, [stopCamera, stopMic]);
 
   const calibrateNeutralFace = useCallback(() => {
-    if (latestRawEdgeRef.current > 2) {
-      baselineEdgeRef.current = latestRawEdgeRef.current;
-      if (trackerRef.current) {
-        trackerRef.current.resetFacialBaseline(latestRawEdgeRef.current);
-        setAdaptiveThresholds(trackerRef.current.getThresholds());
-      }
-      smoothedGrimaceRef.current = 0.1;
-      sustainedDurationRef.current = 0;
+    const proc = processorRef.current;
+    if (proc && proc.calibrateNeutralFace()) {
+      setAdaptiveThresholds(proc.thresholds());
       setIsCalibrated(true);
+    }
+  }, []);
+
+  const relearnRoom = useCallback(() => {
+    const proc = processorRef.current;
+    if (proc) {
+      proc.tracker.relearnRoom();
+      setAdaptiveThresholds(proc.thresholds());
     }
   }, []);
 
@@ -273,7 +273,8 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
       const dtSec = Math.min(1, Math.max(0.05, (now - lastTick) / 1000));
       lastTick = now;
 
-      const tracker = trackerRef.current!;
+      const proc = processorRef.current!;
+      const nowSec = now / 1000;
 
       // 1. Process camera frame for facial grimace & optical motion velocity
       if (cameraActive && hiddenVideoRef.current && canvasRef.current) {
@@ -284,36 +285,19 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
             ctx.drawImage(video, 0, 0, PROCESS_WIDTH, PROCESS_HEIGHT);
             const imgData = ctx.getImageData(0, 0, PROCESS_WIDTH, PROCESS_HEIGHT);
             const gray = extractGrayscale(imgData.data, PROCESS_WIDTH * PROCESS_HEIGHT);
-            const currentThresholds = tracker.getThresholds();
             const vision = computeFrameMotionAndGrimace(
               prevGrayRef.current,
               gray,
               PROCESS_WIDTH,
               PROCESS_HEIGHT,
-              currentThresholds.avgFacialEdgeEnergy ?? baselineEdgeRef.current
+              proc.tracker.faceReference()
             );
             prevGrayRef.current = gray;
-            latestRawEdgeRef.current = vision.rawEdgeEnergy;
 
-            // Auto-capture initial neutral baseline after warm-up frames
-            if (baselineEdgeRef.current === null && vision.rawEdgeEnergy > 3) {
-              baselineEdgeRef.current = vision.rawEdgeEnergy;
-              tracker.resetFacialBaseline(vision.rawEdgeEnergy);
-              setIsCalibrated(true);
-            }
-
-            tracker.updateVision(
-              vision.movementVelocity,
-              vision.rawEdgeEnergy,
-              vision.grimaceScore
-            );
-            const adaptedMovement = tracker.adjustMovement(vision.movementVelocity);
-
-            // Smooth readings via exponential moving average to avoid jitter
-            smoothedMovementRef.current =
-              smoothedMovementRef.current * 0.55 + adaptedMovement * 0.45;
-            smoothedGrimaceRef.current =
-              smoothedGrimaceRef.current * 0.65 + vision.grimaceScore * 0.35;
+            const wasCalibrated = proc.calibrated;
+            // Adaptive baselines + smoothing (grimace re-scored vs the learned face).
+            proc.processVision(vision, nowSec);
+            if (!wasCalibrated && proc.calibrated) setIsCalibrated(true);
             setMotionBands(vision.motionBands);
           }
         }
@@ -322,13 +306,12 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
       // 2. Process microphone buffer for waveform & fundamental pitch (Hz)
       if (micActive && analyserRef.current && audioBufferRef.current && audioCtxRef.current) {
         analyserRef.current.getFloatTimeDomainData(audioBufferRef.current);
-        const currentThresholds = tracker.getThresholds();
         const audioMetrics = detectPitchAutocorrelation(
           audioBufferRef.current,
           audioCtxRef.current.sampleRate,
-          { noiseFloorRms: currentThresholds.audioRmsFloor }
+          { noiseFloorRms: proc.thresholds().audioRmsFloor }
         );
-        tracker.updateAudio(audioMetrics.rms, audioMetrics.isVocalizing);
+        proc.processAudio(audioMetrics, nowSec);
 
         setMicRms(audioMetrics.rms);
 
@@ -340,13 +323,6 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
           wave.push(Number((buf[i * step] || 0).toFixed(4)));
         }
         setWaveform(wave);
-
-        if (audioMetrics.isVocalizing) {
-          smoothedPitchRef.current = smoothedPitchRef.current * 0.45 + audioMetrics.pitchHz * 0.55;
-        } else {
-          // Decay pitch gently back toward ambient quiet range (~95 Hz or 0)
-          smoothedPitchRef.current = Math.max(0, smoothedPitchRef.current * 0.72);
-        }
       }
 
       // 3. Emit locked EdgeSignalPayload at ~2Hz into the triage dashboard
@@ -354,29 +330,9 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
         const emitDt = lastEmitAtRef.current === 0 ? 0.5 : (now - lastEmitAtRef.current) / 1000;
         lastEmitAtRef.current = now;
 
-        const grimace = cameraActive ? Number(smoothedGrimaceRef.current.toFixed(2)) : 0.11;
-        const movement = cameraActive ? Number(smoothedMovementRef.current.toFixed(2)) : 0.07;
-        const pitch = micActive ? Math.round(smoothedPitchRef.current) : 108;
-        const liveThresholds = tracker.getThresholds();
-        setAdaptiveThresholds(liveThresholds);
-
-        sustainedDurationRef.current = updateSustainedDuration(
-          sustainedDurationRef.current,
-          {
-            grimace_score: grimace,
-            movement_velocity: movement,
-            audio_pitch_hz: pitch,
-          },
-          emitDt,
-          liveThresholds
-        );
-
-        onLivePayloadRef.current({
-          grimace_score: grimace,
-          movement_velocity: movement,
-          audio_pitch_hz: pitch,
-          duration_sec: sustainedDurationRef.current,
-        });
+        const { payload, thresholds } = proc.emit(emitDt, { camera: cameraActive, mic: micActive });
+        setAdaptiveThresholds(thresholds);
+        onLivePayloadRef.current(payload);
       }
     }, 110);
 
@@ -415,5 +371,6 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
     startBoth,
     stopAll,
     calibrateNeutralFace,
+    relearnRoom,
   };
 }

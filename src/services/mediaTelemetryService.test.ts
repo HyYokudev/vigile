@@ -77,52 +77,58 @@ test('updateSustainedDuration accumulates on anomalies and decays during calm ba
   assert.equal(d2, 1.0);
 });
 
-test('AdaptiveBaselineTracker adapts thresholds to ambient motion, audio noise, and resting face', () => {
+test('AdaptiveBaselineTracker learns room motion, mic noise and resting face; a pain spike does not corrupt it', () => {
   const tracker = new AdaptiveBaselineTracker();
   const base = tracker.getThresholds();
   assert.equal(base.mediumMovementVelocity, 0.3);
   assert.equal(base.mediumGrimaceScore, 0.35);
+  assert.equal(base.calibrating, true);
 
-  // Feed calm frames with elevated surrounding motion jitter (~0.14) and elevated resting grimace (~0.24)
+  // Calm frames with elevated surrounding motion (~0.14), a resting face, and room noise.
   for (let i = 0; i < 40; i++) {
     tracker.updateVision(0.14, 18, 0.24);
     tracker.updateAudio(0.06, false);
   }
 
   const adapted = tracker.getThresholds();
-  assert.ok(
-    adapted.ambientMotionFloor > 0.1,
-    `Expected ambientMotionFloor > 0.10, got ${adapted.ambientMotionFloor}`
-  );
-  assert.ok(
-    adapted.mediumMovementVelocity > base.mediumMovementVelocity,
-    `Expected adapted mediumMovementVelocity > 0.30, got ${adapted.mediumMovementVelocity}`
-  );
-  assert.ok(
-    adapted.mediumGrimaceScore > base.mediumGrimaceScore,
-    `Expected adapted mediumGrimaceScore > 0.35, got ${adapted.mediumGrimaceScore}`
-  );
-  assert.ok(
-    adapted.audioRmsFloor > base.audioRmsFloor,
-    `Expected adapted audioRmsFloor > ${base.audioRmsFloor}, got ${adapted.audioRmsFloor}`
-  );
-  assert.ok(
-    tracker.adjustMovement(0.14) < 0.1,
-    `Expected adjustMovement(0.14) to attenuate ambient jitter, got ${tracker.adjustMovement(0.14)}`
-  );
+  assert.equal(adapted.calibrating, false);
+  assert.ok(adapted.ambientMotionFloor > 0.1, `ambientMotionFloor ${adapted.ambientMotionFloor}`);
+  // Compensation happens in the reading, once; clinical thresholds stay fixed so the
+  // server pipeline, Adaption and Gemini judge the same numbers the dashboard does.
+  assert.equal(adapted.mediumMovementVelocity, base.mediumMovementVelocity);
+  assert.equal(adapted.mediumGrimaceScore, base.mediumGrimaceScore);
+  assert.ok(adapted.motionCompensation > 0.05, `motionCompensation ${adapted.motionCompensation}`);
+  assert.ok(tracker.adjustMovement(0.14) < 0.1, `adjustMovement(0.14) = ${tracker.adjustMovement(0.14)}`);
+  // Real movement above the room noise still reads as movement.
+  assert.ok(tracker.adjustMovement(0.5) > 0.4, `adjustMovement(0.5) = ${tracker.adjustMovement(0.5)}`);
+  assert.equal(adapted.avgFacialEdgeEnergy, 18);
+  assert.ok(adapted.audioRmsFloor > base.audioRmsFloor, `audioRmsFloor ${adapted.audioRmsFloor}`);
 
-  // Acute pain spike must NOT corrupt calm baseline
-  const beforeSpike = adapted.mediumMovementVelocity;
+  // Acute pain spike must NOT corrupt the calm baseline
   for (let i = 0; i < 15; i++) {
-    tracker.updateVision(0.92, 42, 0.85);
+    tracker.updateVision(0.92, 42, 0.85, undefined, true);
     tracker.updateAudio(0.25, true);
   }
   const afterSpike = tracker.getThresholds();
-  assert.equal(afterSpike.mediumMovementVelocity, beforeSpike);
+  assert.equal(afterSpike.ambientMotionFloor, adapted.ambientMotionFloor);
+  assert.equal(afterSpike.avgFacialEdgeEnergy, adapted.avgFacialEdgeEnergy);
+  assert.equal(afterSpike.audioRmsFloor, adapted.audioRmsFloor);
 
   // Dynamic noiseFloorRms suppresses background hum below floor
   const hum = generateSineWave(220, 48000, 2048, 0.04); // RMS ~0.028
   const gatedOut = detectPitchAutocorrelation(hum, 48000, { noiseFloorRms: 0.04 });
   assert.equal(gatedOut.isVocalizing, false);
   assert.equal(gatedOut.pitchHz, 0);
+});
+
+test('resting-face drift is slow and capped, so a real grimace still shows', () => {
+  const tracker = new AdaptiveBaselineTracker();
+  let t = 0;
+  for (; t < 5; t += 0.11) tracker.updateVision(0.05, 20, 0.1, t);
+  // Face edge energy sits 60% higher for 10 minutes (sustained pain)...
+  for (; t < 600; t += 0.11) tracker.updateVision(0.05, 32, 0.2, t);
+  const th = tracker.getThresholds();
+  // ...the baseline may drift at most +20%, so the grimace is still measured.
+  assert.ok((th.avgFacialEdgeEnergy ?? 0) <= 24.01, `baseline ${th.avgFacialEdgeEnergy}`);
+  assert.ok((th.faceDriftPct ?? 0) <= 20.01);
 });

@@ -251,3 +251,35 @@ class VideoPathTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AdaptiveBaselineTests(unittest.TestCase):
+    def test_slowly_building_grimace_is_not_learned_away(self) -> None:
+        e = VisionAnomalyEngine(BedBox(0.15, 0.20, 0.85, 0.88), cfg())
+        t = 100.0
+        pose = make_pose(mx=0.50, my=0.45, shoulder_width=0.36)  # close: FACIAL mode
+        res = None
+        for i in range(15 * 20):  # 20 s relaxed (0.15)
+            res = e.process(pose, t, facial_grimace=0.15)
+            t += 1 / 15
+        for i in range(15 * 30):  # grimace builds 0.15 -> 0.65 over 30 s
+            res = e.process(pose, t, facial_grimace=0.15 + 0.5 * i / (15 * 30))
+            t += 1 / 15
+        assert res is not None and res.grimace_score is not None
+        self.assertGreater(res.grimace_score, 0.55)  # previous version learned most of it away
+
+    def test_stillness_bar_rises_only_with_heavy_jitter_and_stays_capped(self) -> None:
+        def bars(jitter: float) -> float:
+            e = VisionAnomalyEngine(BedBox(0.15, 0.20, 0.85, 0.88))
+            rng = random.Random(3)
+            t = 100.0
+            for _ in range(15 * 20):
+                pose = make_pose(mx=0.50 + rng.gauss(0, jitter), my=0.45 + rng.gauss(0, jitter))
+                e.process(pose, t)
+                t += 1 / 15
+            return e._stillness_bars(t, 0.0, False)[0]
+
+        self.assertAlmostEqual(bars(0.002), 0.03, delta=0.005)  # normal camera: spec value
+        heavy = bars(0.02)
+        self.assertGreater(heavy, 0.03)
+        self.assertLessEqual(heavy, 0.06)

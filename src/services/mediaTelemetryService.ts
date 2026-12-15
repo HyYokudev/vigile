@@ -24,9 +24,19 @@ export interface AdaptiveThresholds {
   mediumMovementVelocity: number;
   highMovementVelocity: number;
   criticalMovementVelocity: number;
+  /** Mic gate: quieter sound is treated as silence. Rises with a noisy room, capped. */
   audioRmsFloor: number;
+  /** Learned room motion level (camera noise, fan, flicker), before compensation. */
   ambientMotionFloor: number;
+  /** How much is subtracted from every motion reading (room noise above a quiet room). */
+  motionCompensation: number;
+  /** Adaptive resting-face edge energy (null until the face is seen). */
   avgFacialEdgeEnergy: number | null;
+  /** Resting face vs calibration, in % (positive = face/lighting got "tenser"). */
+  faceDriftPct: number | null;
+  /** True while the first few seconds of room learning are still running. */
+  calibrating: boolean;
+  calibrationProgress: number; // 0..1
   samples: number;
 }
 
@@ -34,146 +44,329 @@ function clampVal(v: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, v));
 }
 
+function percentile(sorted: number[], p: number): number {
+  if (sorted.length === 0) return 0;
+  const idx = clampVal((sorted.length - 1) * p, 0, sorted.length - 1);
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
+}
+
+/** Motion of a normal quiet room (webcam noise); only the room noise ABOVE this is removed. */
+const QUIET_ROOM_MOTION = 0.06;
+const MOTION_WINDOW_SEC = 90;
+const AUDIO_WINDOW_SEC = 60;
+const WARMUP_SEC = 3;
+/** If every sample has been rejected this long, the room itself changed (fan on): relearn. */
+const RELEARN_AFTER_SEC = 120;
+const FACE_TAU_SEC = 60;
+const FACE_DRIFT_MIN = 0.85;
+const FACE_DRIFT_MAX = 1.2;
+
 /**
- * Tracks slow calm-frame baselines for surrounding movement noise, ambient audio
- * noise, and average resting facial expression so clinical alert thresholds adapt
- * to the room without drifting during genuine distress events.
+ * Learns what is "normal" for this room and this patient, without learning away
+ * real distress:
+ *
+ *  - Room motion noise: robust low percentiles (10th/30th) of the last 90 s of CALM
+ *    frames only. Frames well above the current level, and everything during an alert
+ *    episode, are never learned, so a restless minute cannot become "normal". Only the
+ *    noise above a normal quiet room is subtracted from the reading; the clinical
+ *    thresholds themselves stay fixed (one compensation, not two), so the server
+ *    pipeline, Adaption and Gemini see the same corrected numbers the dashboard does.
+ *  - Resting face: slow (~60 s) drift from the calibrated face, only on relaxed calm
+ *    frames, capped at -15% / +20%, so a slowly building grimace still shows.
+ *  - Mic floor: 30th percentile of non-voice frames over 60 s; gate = 1.6x, capped so a
+ *    moan in a noisy room still gets through (periodicity check does the rest).
+ *  - If the room genuinely changes (a fan switched on) and nothing has been learnable for
+ *    2 minutes, it relearns.
  */
 export class AdaptiveBaselineTracker {
-  private ambientMotionMean = 0;
-  private ambientMotionVar = 0;
-  private motionSamples = 0;
+  private readonly enabled: boolean;
+  private clock = 0;
+  private startedAt: number | null = null;
 
-  private ambientAudioRms = 0.008;
-  private audioSamples = 0;
+  private motion: { t: number; v: number }[] = [];
+  private lastMotionAccepted: number | null = null;
+  /** Learn everything (even during alerts) until this time: warm-up or a relearn. */
+  private learnAllUntil: number | null = null;
+  private motionLevelCache = { at: -Infinity, level: 0, spread: 0 };
 
-  private avgFacialEdgeEnergy: number | null = null;
-  private avgGrimaceEma = 0.12;
-  private avgGrimaceVar = 0;
-  private faceSamples = 0;
+  private calibFace: number | null = null;
+  private faceBaseline: number | null = null;
+  private lastFaceT: number | null = null;
 
-  updateVision(rawMotionVelocity: number, rawEdgeEnergy: number, grimaceScore: number): void {
-    // Only adapt movement noise floor on calm/ambient frames (< 0.35)
-    if (Number.isFinite(rawMotionVelocity) && rawMotionVelocity >= 0 && rawMotionVelocity < 0.35) {
-      if (this.motionSamples === 0) {
-        this.ambientMotionMean = rawMotionVelocity;
-        this.ambientMotionVar = 0;
-      } else {
-        const alpha = 0.05;
-        const delta = rawMotionVelocity - this.ambientMotionMean;
-        this.ambientMotionMean += alpha * delta;
-        this.ambientMotionVar = (1 - alpha) * this.ambientMotionVar + alpha * delta * delta;
-      }
-      this.motionSamples += 1;
+  private audio: { t: number; rms: number }[] = [];
+  private sampleCount = 0;
+
+  constructor(options: { enabled?: boolean } = {}) {
+    this.enabled = options.enabled ?? true;
+  }
+
+  private tick(nowSec?: number): number {
+    this.clock = nowSec ?? this.clock + 0.11;
+    if (this.startedAt === null) this.startedAt = this.clock;
+    return this.clock;
+  }
+
+  /** Room motion level (center) and spread from calm frames; 0 until warmed up. */
+  private motionStats(t: number): { level: number; spread: number } {
+    if (t - this.motionLevelCache.at < 1 && this.motionLevelCache.at <= t) {
+      return this.motionLevelCache;
+    }
+    const span = this.motion.length > 1 ? this.motion[this.motion.length - 1].t - this.motion[0].t : 0;
+    if (span < WARMUP_SEC * 0.9) {
+      this.motionLevelCache = { at: t, level: 0, spread: 0 };
+      return this.motionLevelCache;
+    }
+    const sorted = this.motion.map((m) => m.v).sort((a, b) => a - b);
+    const p10 = percentile(sorted, 0.1);
+    const p30 = percentile(sorted, 0.3);
+    const sigma = Math.max(0, (p30 - p10) / 0.758); // Gaussian: p30 - p10 = 0.758 sigma
+    const level = clampVal(p30 + 0.524 * sigma, 0, 0.4); // estimated mean of the noise
+    this.motionLevelCache = { at: t, level, spread: sigma };
+    return this.motionLevelCache;
+  }
+
+  /**
+   * One camera frame. `grimace` is the score vs the current face baseline;
+   * `episodeActive` = an alert episode is in progress (nothing is learned then).
+   */
+  updateVision(
+    rawMotionVelocity: number,
+    rawEdgeEnergy: number,
+    grimaceScore: number,
+    nowSec?: number,
+    episodeActive = false
+  ): void {
+    const t = this.tick(nowSec);
+    this.sampleCount++;
+    if (!this.enabled || !Number.isFinite(rawMotionVelocity) || rawMotionVelocity < 0) return;
+
+    if (this.learnAllUntil === null) this.learnAllUntil = t + WARMUP_SEC; // first warm-up
+    const stuck = this.lastMotionAccepted !== null && t - this.lastMotionAccepted > RELEARN_AFTER_SEC;
+    if (stuck) {
+      // The room changed (fan/lighting) and has stayed changed for 2 min: start over.
+      this.motion = [];
+      this.motionLevelCache.at = -Infinity;
+      this.learnAllUntil = t + WARMUP_SEC;
+    }
+    const learningRoom = t <= this.learnAllUntil;
+    const { level, spread } = this.motionStats(t);
+    const calmFrame = learningRoom || rawMotionVelocity - level < 0.12 + 2 * spread;
+    if ((calmFrame && !episodeActive) || learningRoom) {
+      this.motion.push({ t, v: rawMotionVelocity });
+      this.lastMotionAccepted = t;
+      while (this.motion.length && this.motion[0].t < t - MOTION_WINDOW_SEC) this.motion.shift();
+      this.motionLevelCache.at = Math.min(this.motionLevelCache.at, t - 0.5);
+    } else if (this.lastMotionAccepted === null) {
+      this.lastMotionAccepted = t;
     }
 
-    // Only adapt resting facial expression on calm frames
-    if (
-      Number.isFinite(rawEdgeEnergy) &&
-      rawEdgeEnergy > 3 &&
-      grimaceScore < 0.32 &&
-      rawMotionVelocity < 0.25
-    ) {
-      if (this.avgFacialEdgeEnergy === null) {
-        this.avgFacialEdgeEnergy = rawEdgeEnergy;
-        this.avgGrimaceEma = grimaceScore;
-        this.avgGrimaceVar = 0;
+    // Resting face: initialise on the first visible face, then drift slowly, capped.
+    if (Number.isFinite(rawEdgeEnergy) && rawEdgeEnergy > 3) {
+      if (this.faceBaseline === null || this.calibFace === null) {
+        this.calibFace = rawEdgeEnergy;
+        this.faceBaseline = rawEdgeEnergy;
+        this.lastFaceT = t;
+      } else if (!episodeActive && calmFrame && grimaceScore < 0.3) {
+        const dt = clampVal(t - (this.lastFaceT ?? t), 0, 0.5);
+        const a = 1 - Math.exp(-dt / FACE_TAU_SEC);
+        this.faceBaseline = clampVal(
+          this.faceBaseline + a * (rawEdgeEnergy - this.faceBaseline),
+          this.calibFace * FACE_DRIFT_MIN,
+          this.calibFace * FACE_DRIFT_MAX
+        );
+        this.lastFaceT = t;
       } else {
-        const faceAlpha = 0.03;
-        this.avgFacialEdgeEnergy =
-          this.avgFacialEdgeEnergy * (1 - faceAlpha) + rawEdgeEnergy * faceAlpha;
-        const gAlpha = 0.04;
-        const gDelta = grimaceScore - this.avgGrimaceEma;
-        this.avgGrimaceEma += gAlpha * gDelta;
-        this.avgGrimaceVar = (1 - gAlpha) * this.avgGrimaceVar + gAlpha * gDelta * gDelta;
+        this.lastFaceT = t;
       }
-      this.faceSamples += 1;
     }
   }
 
-  updateAudio(rms: number, isVocalizing: boolean): void {
-    if (!Number.isFinite(rms) || rms < 0) return;
-    // Adapt ambient room audio noise floor during non-vocal or quiet intervals
-    if (!isVocalizing || rms < this.ambientAudioRms * 1.5) {
-      if (this.audioSamples === 0) {
-        this.ambientAudioRms = rms;
-      } else {
-        const alpha = 0.08;
-        this.ambientAudioRms = this.ambientAudioRms * (1 - alpha) + rms * alpha;
-      }
-      this.audioSamples += 1;
-    }
+  updateAudio(rms: number, isVocalizing: boolean, nowSec?: number, episodeActive = false): void {
+    const t = nowSec ?? this.clock;
+    if (!this.enabled || !Number.isFinite(rms) || rms < 0) return;
+    // Voice is never "room noise"; neither is anything during an alert episode.
+    if (isVocalizing || episodeActive) return;
+    this.audio.push({ t, rms });
+    while (this.audio.length && this.audio[0].t < t - AUDIO_WINDOW_SEC) this.audio.shift();
   }
 
+  /** Removes only the room's motion noise ABOVE a normal quiet room. */
   adjustMovement(rawMotionVelocity: number): number {
-    const floor = this.getAmbientMotionFloor();
-    return Number(clampVal(rawMotionVelocity - floor * 0.65, 0, 1).toFixed(3));
+    const comp = this.motionCompensation();
+    return Number(clampVal(rawMotionVelocity - comp, 0, 1).toFixed(3));
+  }
+
+  private motionCompensation(): number {
+    if (!this.enabled) return 0;
+    const { level, spread } = this.motionStats(this.clock);
+    // remove the mean noise plus half its spread, above a normal quiet room
+    return clampVal(level + 0.5 * spread - QUIET_ROOM_MOTION, 0, 0.35);
+  }
+
+  /** Face baseline the grimace should be measured against. */
+  faceReference(): number | null {
+    return this.enabled ? this.faceBaseline : this.calibFace;
   }
 
   resetFacialBaseline(rawEdgeEnergy: number): void {
     if (Number.isFinite(rawEdgeEnergy) && rawEdgeEnergy > 2) {
-      this.avgFacialEdgeEnergy = rawEdgeEnergy;
-      this.avgGrimaceEma = 0.1;
-      this.avgGrimaceVar = 0;
-      this.faceSamples = Math.max(1, this.faceSamples);
+      this.calibFace = rawEdgeEnergy;
+      this.faceBaseline = rawEdgeEnergy;
+      this.lastFaceT = this.clock;
     }
   }
 
-  reset(): void {
-    this.ambientMotionMean = 0;
-    this.ambientMotionVar = 0;
-    this.motionSamples = 0;
-    this.ambientAudioRms = 0.008;
-    this.audioSamples = 0;
-    this.avgFacialEdgeEnergy = null;
-    this.avgGrimaceEma = 0.12;
-    this.avgGrimaceVar = 0;
-    this.faceSamples = 0;
+  /** Forget the room (e.g. the camera moved); the face calibration is kept. */
+  relearnRoom(): void {
+    this.motion = [];
+    this.audio = [];
+    this.lastMotionAccepted = null;
+    this.learnAllUntil = null;
+    this.motionLevelCache = { at: -Infinity, level: 0, spread: 0 };
+    this.startedAt = this.clock;
   }
 
-  private getAmbientMotionFloor(): number {
-    if (this.motionSamples < 3) return 0;
-    const std = Math.sqrt(Math.max(0, this.ambientMotionVar));
-    return Number(clampVal(this.ambientMotionMean + 1.2 * std, 0, 0.25).toFixed(3));
+  reset(): void {
+    this.relearnRoom();
+    this.calibFace = null;
+    this.faceBaseline = null;
+    this.lastFaceT = null;
+    this.sampleCount = 0;
+    this.startedAt = null;
   }
 
   getThresholds(): AdaptiveThresholds {
-    const ambientMotionFloor = this.getAmbientMotionFloor();
-    const motionShift = clampVal(ambientMotionFloor * 0.85, 0, 0.25);
-
-    const grimaceStd = Math.sqrt(Math.max(0, this.avgGrimaceVar));
-    const faceLift =
-      this.faceSamples >= 3
-        ? clampVal(Math.max(0, this.avgGrimaceEma - 0.12) * 0.7 + grimaceStd * 0.9, 0, 0.23)
-        : 0;
-
-    const audioRmsFloor =
-      this.audioSamples >= 2
-        ? Number(clampVal(Math.max(0.015, this.ambientAudioRms * 2.2), 0.015, 0.12).toFixed(4))
-        : 0.015;
-
+    const { level } = this.motionStats(this.clock);
+    let audioFloor = 0.008;
+    const audioSpan = this.audio.length > 1 ? this.audio[this.audio.length - 1].t - this.audio[0].t : 0;
+    if (this.enabled && audioSpan >= WARMUP_SEC * 0.9) {
+      audioFloor = percentile(this.audio.map((a) => a.rms).sort((x, y) => x - y), 0.3);
+    }
+    const elapsed = this.startedAt === null ? 0 : this.clock - this.startedAt;
+    const progress = this.enabled ? clampVal(elapsed / WARMUP_SEC, 0, 1) : 1;
     return {
-      mediumGrimaceScore: Number(
-        clampVal(CLINICAL_THRESHOLDS.mediumGrimaceScore + faceLift, 0.35, 0.58).toFixed(3)
-      ),
-      highGrimaceScore: Number(
-        clampVal(CLINICAL_THRESHOLDS.highGrimaceScore + faceLift * 0.65, 0.7, 0.85).toFixed(3)
-      ),
-      mediumMovementVelocity: Number(
-        clampVal(CLINICAL_THRESHOLDS.mediumMovementVelocity + motionShift, 0.3, 0.55).toFixed(3)
-      ),
-      highMovementVelocity: Number(
-        clampVal(CLINICAL_THRESHOLDS.highMovementVelocity + motionShift * 0.8, 0.55, 0.75).toFixed(3)
-      ),
-      criticalMovementVelocity: Number(
-        clampVal(CLINICAL_THRESHOLDS.criticalMovementVelocity + motionShift * 0.28, 0.85, 0.92).toFixed(3)
-      ),
-      audioRmsFloor,
-      ambientMotionFloor,
-      avgFacialEdgeEnergy:
-        this.avgFacialEdgeEnergy !== null ? Number(this.avgFacialEdgeEnergy.toFixed(2)) : null,
-      samples: this.motionSamples + this.audioSamples + this.faceSamples,
+      mediumGrimaceScore: CLINICAL_THRESHOLDS.mediumGrimaceScore,
+      highGrimaceScore: CLINICAL_THRESHOLDS.highGrimaceScore,
+      mediumMovementVelocity: CLINICAL_THRESHOLDS.mediumMovementVelocity,
+      highMovementVelocity: CLINICAL_THRESHOLDS.highMovementVelocity,
+      criticalMovementVelocity: CLINICAL_THRESHOLDS.criticalMovementVelocity,
+      audioRmsFloor: Number(clampVal(Math.max(0.015, audioFloor * 1.6), 0.015, 0.06).toFixed(4)),
+      ambientMotionFloor: Number(level.toFixed(3)),
+      motionCompensation: Number(this.motionCompensation().toFixed(3)),
+      avgFacialEdgeEnergy: this.faceReference() !== null ? Number(this.faceReference()!.toFixed(2)) : null,
+      faceDriftPct:
+        this.faceBaseline !== null && this.calibFace
+          ? Number((((this.faceBaseline - this.calibFace) / this.calibFace) * 100).toFixed(1))
+          : null,
+      calibrating: progress < 1,
+      calibrationProgress: Number(progress.toFixed(2)),
+      samples: this.sampleCount,
     };
+  }
+}
+
+/**
+ * The dashboard's per-tick webcam + mic processing (previously inline in useLiveSensors),
+ * as a plain class so it can be unit-tested and simulated.
+ */
+export class LiveSignalProcessor {
+  readonly tracker: AdaptiveBaselineTracker;
+
+  constructor(options: { adaptive?: boolean } = {}) {
+    this.tracker = new AdaptiveBaselineTracker({ enabled: options.adaptive ?? true });
+  }
+
+  private baselineEdge: number | null = null;
+  private latestRawEdge = 0;
+  private smoothedGrimace = 0.11;
+  private smoothedMovement = 0.07;
+  private smoothedPitch = 105;
+  private sustained = 0;
+  calibrated = false;
+
+  /** One camera frame: raw motion, facial edge energy and ROI flux. Returns the grimace used. */
+  processVision(
+    v: { movementVelocity: number; rawEdgeEnergy: number; roiFlux: number },
+    nowSec?: number
+  ): number {
+    const grimace = grimaceFromEdge(v.rawEdgeEnergy, v.roiFlux, this.tracker.faceReference() ?? this.baselineEdge);
+    this.latestRawEdge = v.rawEdgeEnergy;
+    if (this.baselineEdge === null && v.rawEdgeEnergy > 3) {
+      this.baselineEdge = v.rawEdgeEnergy;
+      this.tracker.resetFacialBaseline(v.rawEdgeEnergy);
+      this.calibrated = true;
+    }
+    // Nothing is learned while an alert episode is running.
+    this.tracker.updateVision(v.movementVelocity, v.rawEdgeEnergy, grimace, nowSec, this.sustained > 0);
+    const adapted = this.tracker.adjustMovement(v.movementVelocity);
+    this.smoothedMovement = this.smoothedMovement * 0.55 + adapted * 0.45;
+    this.smoothedGrimace = this.smoothedGrimace * 0.65 + grimace * 0.35;
+    return grimace;
+  }
+
+  processAudio(m: AudioFrameMetrics, nowSec?: number): void {
+    this.tracker.updateAudio(m.rms, m.isVocalizing, nowSec, this.sustained > 0);
+    if (m.isVocalizing) {
+      this.smoothedPitch = this.smoothedPitch * 0.45 + m.pitchHz * 0.55;
+    } else {
+      this.smoothedPitch = Math.max(0, this.smoothedPitch * 0.72);
+    }
+  }
+
+  thresholds(): AdaptiveThresholds {
+    return this.tracker.getThresholds();
+  }
+
+  /** ~2 Hz reading for the dashboard. */
+  emit(
+    dtSec: number,
+    active: { camera: boolean; mic: boolean }
+  ): {
+    payload: { grimace_score: number; movement_velocity: number; audio_pitch_hz: number; duration_sec: number };
+    thresholds: AdaptiveThresholds;
+  } {
+    const grimace = active.camera ? Number(this.smoothedGrimace.toFixed(2)) : 0.11;
+    const movement = active.camera ? Number(this.smoothedMovement.toFixed(2)) : 0.07;
+    const pitch = active.mic ? Math.round(this.smoothedPitch) : 108;
+    const thresholds = this.tracker.getThresholds();
+    this.sustained = updateSustainedDuration(
+      this.sustained,
+      { grimace_score: grimace, movement_velocity: movement, audio_pitch_hz: pitch },
+      dtSec,
+      thresholds
+    );
+    return {
+      payload: { grimace_score: grimace, movement_velocity: movement, audio_pitch_hz: pitch, duration_sec: this.sustained },
+      thresholds,
+    };
+  }
+
+  calibrateNeutralFace(): boolean {
+    if (this.latestRawEdge <= 2) return false;
+    this.baselineEdge = this.latestRawEdge;
+    this.tracker.resetFacialBaseline(this.latestRawEdge);
+    this.smoothedGrimace = 0.1;
+    this.sustained = 0;
+    this.calibrated = true;
+    return true;
+  }
+
+  resetDuration(): void {
+    this.sustained = 0;
+  }
+
+  resetCamera(): void {
+    this.baselineEdge = null;
+    this.calibrated = false;
+  }
+
+  reset(): void {
+    this.tracker.reset();
+    this.baselineEdge = null;
+    this.calibrated = false;
+    this.sustained = 0;
   }
 }
 
@@ -181,7 +374,26 @@ export interface VisionFrameMetrics {
   movementVelocity: number;
   grimaceScore: number;
   rawEdgeEnergy: number;
+  roiFlux: number; // facial ROI micro-movement (contraction) flux
   motionBands: number[]; // 12 spatial activity bars (0..1) for real-time visualizer
+}
+
+/** Grimace score from facial edge energy vs a resting-face baseline (null = uncalibrated). */
+export function grimaceFromEdge(
+  rawEdgeEnergy: number,
+  roiFlux: number,
+  baselineEdgeEnergy: number | null
+): number {
+  if (baselineEdgeEnergy !== null && baselineEdgeEnergy > 2) {
+    // Relative tension rise over calibrated calm face + facial micro-movement contraction
+    const tensionDelta = Math.max(0, (rawEdgeEnergy - baselineEdgeEnergy) / (baselineEdgeEnergy * 0.65));
+    const contractionFlux = Math.min(1, roiFlux / 20);
+    return Math.min(1, Math.max(0.06, 0.1 + tensionDelta * 0.68 + contractionFlux * 0.32));
+  }
+  // Uncalibrated heuristic combining facial contrast tension and central facial contraction flux
+  const normalizedEdge = Math.min(1, Math.max(0, (rawEdgeEnergy - 10) / 48));
+  const contractionFlux = Math.min(1, roiFlux / 22);
+  return Math.min(1, Math.max(0.05, normalizedEdge * 0.55 + contractionFlux * 0.45));
 }
 
 /**
@@ -328,6 +540,7 @@ export function computeFrameMotionAndGrimace(
   if (totalPixels === 0 || currGray.length < totalPixels) {
     return {
       movementVelocity: 0,
+      roiFlux: 0,
       grimaceScore: 0,
       rawEdgeEnergy: 0,
       motionBands: Array(12).fill(0),
@@ -393,26 +606,13 @@ export function computeFrameMotionAndGrimace(
   const rawEdgeEnergy = roiPixels > 0 ? gradientSum / roiPixels : 0;
   const roiFlux = roiPixels > 0 ? roiMotionSum / roiPixels : 0;
 
-  let grimaceScore: number;
-  if (baselineEdgeEnergy !== null && baselineEdgeEnergy > 2) {
-    // Relative tension rise over calibrated calm face + facial micro-movement contraction
-    const tensionDelta = Math.max(
-      0,
-      (rawEdgeEnergy - baselineEdgeEnergy) / (baselineEdgeEnergy * 0.65)
-    );
-    const contractionFlux = Math.min(1, roiFlux / 20);
-    grimaceScore = Math.min(1, Math.max(0.06, 0.1 + tensionDelta * 0.68 + contractionFlux * 0.32));
-  } else {
-    // Uncalibrated heuristic combining facial contrast tension and central facial contraction flux
-    const normalizedEdge = Math.min(1, Math.max(0, (rawEdgeEnergy - 10) / 48));
-    const contractionFlux = Math.min(1, roiFlux / 22);
-    grimaceScore = Math.min(1, Math.max(0.05, normalizedEdge * 0.55 + contractionFlux * 0.45));
-  }
+  const grimaceScore = grimaceFromEdge(rawEdgeEnergy, roiFlux, baselineEdgeEnergy);
 
   return {
     movementVelocity,
     grimaceScore: Number(grimaceScore.toFixed(3)),
     rawEdgeEnergy: Number(rawEdgeEnergy.toFixed(2)),
+    roiFlux: Number(roiFlux.toFixed(3)),
     motionBands,
   };
 }

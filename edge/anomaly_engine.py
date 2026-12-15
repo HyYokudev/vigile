@@ -167,8 +167,14 @@ class EngineConfig:
     # motion measure already rejects jitter and a learned floor would also absorb real
     # small movements (e.g. a hand answering the Stimulus Check).
     adaptive_thresholds: bool = True
-    adaptive_motion_alpha: float = 0.05
-    adaptive_facial_alpha: float = 0.05
+    adaptive_motion_alpha: float = 0.05  # (unused since v3: learning is time-based, see below)
+    adaptive_facial_alpha: float = 0.05  # (unused since v3)
+    # Adaptive baselines v3: learn only from calm moments, slowly, and never during an alert.
+    adaptive_window_sec: float = 90.0  # room-noise history used for the robust percentiles
+    adaptive_warmup_sec: float = 3.0
+    adaptive_face_tau_sec: float = 60.0  # resting-face drift time constant
+    adaptive_face_max_lift: float = 0.12  # most a resting-face offset can remove (x0.7)
+    adaptive_still_max: float = 0.06  # stillness bar never rises above this
 
 
 @dataclass
@@ -396,8 +402,11 @@ class VisionAnomalyEngine:
         self._limb_vel: float = 0.0
         self._limb_raw_hist: deque[tuple[float, float]] = deque()  # (t, limb speed)
         self._gap_ema: float | None = None
-        self._ambient_vel_ema: float | None = None
+        self._ambient_vel_ema: float | None = None  # reported room-motion level
         self._avg_facial_grimace: float | None = None
+        self._face_ts: float | None = None
+        self._amb_samples: deque[tuple[float, float]] = deque()  # calm activity (t, v)
+        self._still_samples: deque[tuple[float, float]] = deque()  # calm net motion (t, v)
         self._shoulder_width: float = 0.0
         self._torso_len: float | None = None
         self._last_walk_outside_ts: float | None = None  # walking upright outside the bed
@@ -504,13 +513,25 @@ class VisionAnomalyEngine:
         if detection_mode == "FACIAL":
             raw_grimace = _clamp(float(facial_grimace), 0.0, 1.0) if facial_grimace is not None else 0.0
             if self.config.adaptive_thresholds and facial_grimace is not None:
-                if raw_grimace < 0.35 and self._agitation_sec == 0.0 and self._high_z_sec == 0.0:
-                    if self._avg_facial_grimace is None:
+                # Resting face: learn slowly (~60 s), only from relaxed calm frames and never
+                # during an alert, so a grimace that builds over 30 s is not learned away.
+                calm = (
+                    raw_grimace < 0.3
+                    and self._agitation_sec == 0.0
+                    and self._high_z_sec == 0.0
+                    and self._active_event_key is None
+                )
+                if self._avg_facial_grimace is None:
+                    if calm:
                         self._avg_facial_grimace = raw_grimace
-                    else:
-                        fa = self.config.adaptive_facial_alpha
-                        self._avg_facial_grimace = (1.0 - fa) * self._avg_facial_grimace + fa * raw_grimace
-                excess_face = max(0.0, (self._avg_facial_grimace or 0.0) - 0.12)
+                elif calm:
+                    dtf = _clamp(timestamp_sec - (self._face_ts or timestamp_sec), 0.0, 0.5)
+                    a = 1.0 - math.exp(-dtf / self.config.adaptive_face_tau_sec)
+                    self._avg_facial_grimace += a * (raw_grimace - self._avg_facial_grimace)
+                self._face_ts = timestamp_sec
+                excess_face = _clamp(
+                    (self._avg_facial_grimace or 0.0) - 0.12, 0.0, self.config.adaptive_face_max_lift
+                )
                 grimace_value = round(_clamp(raw_grimace - excess_face * 0.7, 0.0, 1.0), 3)
             else:
                 grimace_value = round(raw_grimace, 3)
@@ -555,10 +576,14 @@ class VisionAnomalyEngine:
             self._speed_hist.popleft()
         activity = sum(v for _, v in self._speed_hist) / len(self._speed_hist)
         movement_velocity = round(_clamp(activity, 0.0, 1.0), 3)
-        if self.config.adaptive_thresholds and movement_velocity < 0.25 and self._agitation_sec == 0.0:
-            ma = self.config.adaptive_motion_alpha
-            prev_amb = self._ambient_vel_ema if self._ambient_vel_ema is not None else movement_velocity
-            self._ambient_vel_ema = (1.0 - ma) * prev_amb + ma * movement_velocity
+        episode = self._agitation_sec > 0.0 or self._active_event_key is not None
+        if self.config.adaptive_thresholds and movement_velocity < 0.25 and not episode:
+            self._amb_samples.append((timestamp_sec, movement_velocity))
+            while self._amb_samples and self._amb_samples[0][0] < timestamp_sec - self.config.adaptive_window_sec:
+                self._amb_samples.popleft()
+            lvl = self._robust_level(self._amb_samples)
+            if lvl is not None:
+                self._ambient_vel_ema = lvl[0]
 
         # Net displacement over ~0.5 s: jitter averages out, real movement doesn't.
         self._m_hist.append((timestamp_sec, smx, smy))
@@ -615,9 +640,10 @@ class VisionAnomalyEngine:
 
         # Stillness timer with hysteresis (< 0.03 increments, >= 0.08 resets)
         step_dt = valid_dt if valid_dt > 0 else dt
-        if moving_vel < self.config.stillness_enter_vel:
+        still_enter, still_reset = self._stillness_bars(timestamp_sec, moving_vel, episode)
+        if moving_vel < still_enter:
             self._stillness_sec += step_dt
-        elif moving_vel >= self.config.stillness_reset_vel:
+        elif moving_vel >= still_reset:
             self._stillness_sec = 0.0
 
         # Track drop latch for BED_FALL
@@ -720,12 +746,12 @@ class VisionAnomalyEngine:
             )
             if gap_collapsed_recent or gap_collapsed_baseline or vertical_drop / body > drop_thr:
                 self._slump_latched_in_bed = True
-            elif moving_vel >= self.config.stillness_reset_vel and (
+            elif moving_vel >= still_reset and (
                 self._baseline_head_neck_gap is None
                 or head_neck_gap >= self._baseline_head_neck_gap * 0.8
             ):
                 self._slump_latched_in_bed = False
-        elif not in_bed_zone or lying_down and moving_vel >= self.config.stillness_reset_vel:
+        elif not in_bed_zone or lying_down and moving_vel >= still_reset:
             self._slump_latched_in_bed = False
 
         # Contactless breathing: only meaningful while the patient is still.
@@ -803,6 +829,37 @@ class VisionAnomalyEngine:
         )
 
     # ------------------------------------------------------------------ v2 helpers
+
+    @staticmethod
+    def _robust_level(samples: "deque[tuple[float, float]]") -> tuple[float, float] | None:
+        """(mean, sigma) of the noise from the 10th/30th percentiles; None until warm."""
+        if len(samples) < 2 or samples[-1][0] - samples[0][0] < 2.7:
+            return None
+        vals = sorted(v for _, v in samples)
+        def pct(q: float) -> float:
+            i = (len(vals) - 1) * q
+            lo, hi = int(math.floor(i)), int(math.ceil(i))
+            return vals[lo] + (vals[hi] - vals[lo]) * (i - lo)
+        p10, p30 = pct(0.10), pct(0.30)
+        sigma = max(0.0, (p30 - p10) / 0.758)
+        return p30 + 0.524 * sigma, sigma
+
+    def _stillness_bars(self, ts: float, moving_vel: float, episode: bool) -> tuple[float, float]:
+        """Stillness enter/reset thresholds. Spec 0.03/0.08, raised only as far as the
+        camera's measured jitter needs (learned from calm frames), capped at 0.06."""
+        enter, reset = self.config.stillness_enter_vel, self.config.stillness_reset_vel
+        if not self.config.adaptive_thresholds:
+            return enter, reset
+        if not episode and moving_vel < reset:
+            self._still_samples.append((ts, moving_vel))
+            while self._still_samples and self._still_samples[0][0] < ts - self.config.adaptive_window_sec:
+                self._still_samples.popleft()
+        lvl = self._robust_level(self._still_samples)
+        if lvl is None:
+            return enter, reset
+        noise_hi = lvl[0] + 2.0 * lvl[1]  # ~98th percentile of the jitter
+        enter = _clamp(max(enter, noise_hi), enter, self.config.adaptive_still_max)
+        return enter, max(reset, enter + 0.03)
 
     def _limb_motion(
         self, landmarks: dict[int, LandmarkPoint], ts: float, dt: float, k: float

@@ -271,13 +271,25 @@ export function AdaptiveSensorGrid({
               {classifierSource === 'adaption-api' ? 'Classifier: Adaption AI' : 'Classifier: Local Rules v1'}
             </span>
             {!isRemote && (sensors.cameraActive || sensors.micActive) && (
-              <span
+              <button
+                type="button"
                 data-testid="adaptive-thresholds-badge"
-                title="Thresholds automatically adapt to ambient movement noise, room noise floor, and average resting facial expression"
-                className="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-700"
+                onClick={sensors.relearnRoom}
+                title="Learns this room's camera/motion noise, the mic noise floor and the patient's resting face, from calm moments only (never during an alert). Click to re-learn the room after moving the camera."
+                className={`inline-flex items-center rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                  sensors.adaptiveThresholds.calibrating
+                    ? 'border-amber-200 bg-amber-50 text-amber-700'
+                    : 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                }`}
               >
-                {`ADAPTIVE · F≥${sensors.adaptiveThresholds.mediumGrimaceScore.toFixed(2)} · M≥${sensors.adaptiveThresholds.mediumMovementVelocity.toFixed(2)} · RMS≥${(sensors.adaptiveThresholds.audioRmsFloor * 100).toFixed(1)}%`}
-              </span>
+                {sensors.adaptiveThresholds.calibrating
+                  ? `LEARNING ROOM ${Math.round(sensors.adaptiveThresholds.calibrationProgress * 100)}%`
+                  : `ADAPTIVE · room motion −${sensors.adaptiveThresholds.motionCompensation.toFixed(2)} · face ${
+                      sensors.adaptiveThresholds.faceDriftPct === null
+                        ? '–'
+                        : `${sensors.adaptiveThresholds.faceDriftPct >= 0 ? '+' : ''}${sensors.adaptiveThresholds.faceDriftPct.toFixed(0)}%`
+                    } · mic gate ${(sensors.adaptiveThresholds.audioRmsFloor * 100).toFixed(1)}%`}
+              </button>
             )}
           </p>
         </div>

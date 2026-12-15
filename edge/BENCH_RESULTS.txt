@@ -31,13 +31,26 @@ Must alarm                 detected   false   time to alert
   thrashing 15 s (AGITATION) 96 / 96    0     9.4 s   (spec: 8 s)
   sit at bed edge            96 / 96    0     ~1 s
 
-TOTAL: 1,440 runs, 0 misses, 0 false alarms.
+TOTAL: 1,440 runs, 0 misses, 0 false alarms (re-checked after adaptive v3).
 
 STRESS  (3x jitter, up to 10% of body size per landmark, and 10% dropped frames)
 ---------------------------------------------------------------------------------
   Still 0 false alarms in every scenario: with a bad signal it stays quiet.
-  Thrashing, bed-exit warning, fall out of view: 48 / 48.
-  Falls in view: 24 / 48.  Silent slump: 36 / 48.  Slump + hand answer: 20 / 48.
+  Thrashing, bed-exit warning, fall out of view, silent slump: 48 / 48.
+  Slump + hand answer: 40 / 48.   Falls in view: 28-32 / 48.
+  (Adaptive stillness, v3: the stillness bar rises only as far as the measured
+  camera jitter needs, capped at 0.06. Before it: slump 36/48, hand 20/48.)
+
+ADAPTIVE THRESHOLDS (browser webcam + mic)  -  npx tsx src/services/adaptiveSim.ts
+---------------------------------------------------------------------------------
+                                        previous   new     adaptation OFF
+  real restlessness caught (3 rooms)      0%     92-97%     96-100%
+  slowly building grimace caught          0%      95%        96%
+  very noisy room, still: false alerts    -        0%        55%
+  fan switched on: false after relearn    -        0%        83%
+  lighting change on face: false alerts   -        0%         9%
+  moan / soft moan / scream caught       95-97%  95-97%     95-97%
+  The previous version learned real movement and pain as "normal" within seconds.
 
 WHAT THE BENCH FOUND AND FIXED (before -> after, normal conditions)
 -------------------------------------------------------------------
