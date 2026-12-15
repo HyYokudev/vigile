@@ -139,6 +139,8 @@ export interface PipelineEngineOptions {
   realertCooldownMs?: number;
   /** At most one Gemini call per bed in this window (CRITICAL always gets one). */
   geminiThrottleMs?: number;
+  /** After the patient answers a check, don't re-check the same stillness for this long. */
+  recheckAfterResponseMs?: number;
   defaultLanguage?: StimulusLanguage;
   bedtime?: Partial<BedtimeSettings>;
   maxLogEntries?: number;
@@ -230,13 +232,20 @@ interface BedState {
   lastSignal: EdgeSignalPayload | null;
   lastGeminiAt: number;
   language: StimulusLanguage | null;
+  /** When the patient last answered a Stimulus Check (responsive -> no re-check for a while). */
+  respondedAt: number;
 }
 
 export class PipelineEngine {
   private readonly opts: Required<
     Pick<
       PipelineEngineOptions,
-      'stimulusWindowSec' | 'realertCooldownMs' | 'geminiThrottleMs' | 'defaultLanguage' | 'maxLogEntries'
+      | 'stimulusWindowSec'
+      | 'realertCooldownMs'
+      | 'geminiThrottleMs'
+      | 'defaultLanguage'
+      | 'maxLogEntries'
+      | 'recheckAfterResponseMs'
     >
   > &
     PipelineEngineOptions;
@@ -261,6 +270,7 @@ export class PipelineEngine {
       stimulusWindowSec: 8,
       realertCooldownMs: 30_000,
       geminiThrottleMs: 20_000,
+      recheckAfterResponseMs: 60_000,
       defaultLanguage: 'en',
       maxLogEntries: 500,
       ...options,
@@ -316,6 +326,11 @@ export class PipelineEngine {
     this.funnel.rawEvents++;
 
     if (result.requiresStimulusCheck) {
+      if (t - bed.respondedAt < this.opts.recheckAfterResponseMs) {
+        // Patient answered a check moments ago: the same stillness is not a new emergency.
+        bed.lastKey = key;
+        return null;
+      }
       if (this.isBedtimeActive()) {
         this.funnel.suppressedByBedtime++;
         const decision = this.record(bedId, payload, source, result, {
@@ -445,6 +460,7 @@ export class PipelineEngine {
     if (status === 'RESPONDED') {
       this.funnel.resolvedByStimulus++;
       bed.lastKey = null;
+      bed.respondedAt = this.now();
       const decision = this.record(
         bedId,
         { ...base, stimulus_result: 'RESPONDED' },
@@ -659,7 +675,7 @@ export class PipelineEngine {
   private bed(bedId: string): BedState {
     let bed = this.beds.get(bedId);
     if (!bed) {
-      bed = { lastKey: null, lastEmittedAt: 0, lastSignal: null, lastGeminiAt: 0, language: null };
+      bed = { lastKey: null, lastEmittedAt: 0, lastSignal: null, lastGeminiAt: 0, language: null, respondedAt: 0 };
       this.beds.set(bedId, bed);
     }
     return bed;

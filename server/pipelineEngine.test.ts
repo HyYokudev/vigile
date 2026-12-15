@@ -180,3 +180,20 @@ test('bed-exit attempt alerts the nurse and counts as a fall-prevention warning'
   assert.equal(criticals.length, 0);
   assert.equal(engine.getFunnel().bedExitWarnings, 1);
 });
+
+test('after the patient responds, the same stillness does not start check after check', () => {
+  const { engine, commands, decisions } = setup();
+  engine.ingest(SLUMP, { bedId: 'BED-04' });
+  mock.timers.tick(2000);
+  engine.ingest({ ...STILL, movement_velocity: 0.12 }, { bedId: 'BED-04' }); // responded
+  for (let i = 0; i < 20; i++) {
+    mock.timers.tick(1000);
+    engine.ingest(SLUMP, { bedId: 'BED-04' }); // engine still says SILENT_SLUMP
+  }
+  assert.equal(commands.length, 1, 'no second check within 60 s of a response');
+  assert.equal(decisions().filter((d) => d.outcome === 'STIMULUS_PENDING').length, 1);
+  mock.timers.tick(45_000);
+  engine.ingest(STILL, { bedId: 'BED-04' });
+  engine.ingest(SLUMP, { bedId: 'BED-04' }); // > 60 s later: check again
+  assert.equal(commands.length, 2);
+});

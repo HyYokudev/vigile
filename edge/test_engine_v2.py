@@ -57,10 +57,12 @@ class BodyRelativeMotionTests(unittest.TestCase):
     def test_same_body_motion_gives_same_velocity_near_and_far(self) -> None:
         def speed(scale: float) -> float:
             e = VisionAnomalyEngine(BOX, cfg())
-            e.process(scaled_pose(scale, 0.50, 0.45), 100.0)
-            # move by 0.2 shoulder-widths in 0.5 s
-            step = 0.2 * 0.20 * scale
-            return e.process(scaled_pose(scale, 0.50 + step, 0.45), 100.5).movement_velocity
+            # steady movement: 0.2 shoulder-widths every 0.1 s for 1.5 s
+            res = None
+            for i in range(16):
+                res = e.process(scaled_pose(scale, 0.40 + i * 0.2 * 0.20 * scale, 0.45), 100.0 + i * 0.1)
+            assert res is not None
+            return res.movement_velocity
 
         near, far = speed(1.0), speed(0.4)
         self.assertGreater(near, 0.05)

@@ -152,6 +152,15 @@ class EngineConfig:
     exit_edge_margin: float = 0.15  # fraction of bed-box width counted as "the edge"
     exit_hold_sec: float = 1.0
     breathing: bool = True
+    # Motion estimation (frame-rate independent, robust to landmark jitter)
+    motion_window_sec: float = 1.0  # "is the patient moving?" = net displacement over this
+    activity_window_sec: float = 1.0  # "how active?" = mean speed over this (agitation)
+    upright_fall_veto_deg: float = 25.0  # upright + full torso after a drop = chair, not floor
+    # Agitation is bursty in real patients: count time clearly active in a sliding window
+    agitation_window_sec: float = 12.0
+    agitation_active_level: float = 0.55
+    # Hands/head: short window, because a wave back and forth cancels out over 1 s
+    limb_window_sec: float = 0.35
 
 
 @dataclass
@@ -365,6 +374,24 @@ class VisionAnomalyEngine:
         self._torso_angle: float | None = None
         self._respiration = RespirationEstimator()
         self._last_breath_eval_ts: float = 0.0
+        self._m_hist: deque[tuple[float, float, float]] = deque()  # (t, mx, my) smoothed M
+        self._speed_hist: deque[tuple[float, float]] = deque()  # (t, path speed)
+        self._moving_vel: float = 0.0  # net-displacement speed (stillness / "is moving")
+        self._ema_m: tuple[float, float] | None = None  # lightly smoothed M for motion
+        self._ema_still: tuple[float, float] | None = None  # heavier smoothing for stillness
+        self._act_hist: deque[tuple[float, float, float]] = deque()  # (t, activity, dt)
+        # Hands and head: a patient answering "please move your hand" may not move their
+        # shoulders at all, so their movement must count too.
+        self._limb_ema: dict[int, tuple[float, float]] = {}
+        self._limb_hist: dict[int, deque[tuple[float, float, float]]] = {}
+        self._limb_vel: float = 0.0
+        self._gap_ema: float | None = None
+        self._shoulder_width: float = 0.0
+        self._torso_len: float | None = None
+        self._last_walk_outside_ts: float | None = None  # walking upright outside the bed
+        self._last_upright_ts: float | None = None
+        self._drop_was_sit_down: bool = False  # drop looked like walking up to a chair
+        self._fall_vetoed: bool = False  # last valid frame: "sat down on a chair", not a fall
 
     def set_bed_box(self, bed_box: BedBox) -> None:
         self.bed_box = bed_box.normalized()
@@ -408,6 +435,23 @@ class VisionAnomalyEngine:
                 bed_id=bed_id,
             )
 
+        # Pose back after a REAL gap (> 0.5 s): start motion history fresh. A single dropped
+        # frame must not reset it, or the next frame measures "movement" over 1/30 s and
+        # landmark jitter looks like motion (this broke stillness timing at 30 fps).
+        if self._last_valid_ts is not None and timestamp_sec - self._last_valid_ts > 0.5:
+            for buf in self._smooth_buffers.values():
+                buf.clear()
+            self._prev_midpoint = None
+            self._last_valid_ts = None
+            self._m_hist.clear()
+            self._speed_hist.clear()
+            self._ema_m = None
+            self._ema_still = None
+            self._limb_ema.clear()
+            self._limb_hist.clear()
+            self._gap_ema = None
+            self._respiration.reset()
+
         # Smooth tracked upper-body coordinates via moving average
         smoothed: dict[int, LandmarkPoint] = {}
         for idx, pt in landmarks.items():
@@ -426,12 +470,20 @@ class VisionAnomalyEngine:
         mx = (ls.x + rs.x) * 0.5
         my = (ls.y + rs.y) * 0.5
         shoulder_width = math.hypot(ls.x - rs.x, ls.y - rs.y)
-        if shoulder_width > 0.02:
-            # Slow-decaying max: tracks the frontal width, ignores turning sideways.
+        self._shoulder_width = shoulder_width
+        lh, rh = smoothed.get(LEFT_HIP), smoothed.get(RIGHT_HIP)
+        if lh and rh and lh.visibility >= 0.5 and rh.visibility >= 0.5:
+            self._torso_len = math.hypot((lh.x + rh.x) * 0.5 - mx, (lh.y + rh.y) * 0.5 - my)
+        else:
+            self._torso_len = None
+        # Body size: shoulders seen side-on overlap (tiny width), so also use torso length.
+        body_size = max(shoulder_width, 0.8 * (self._torso_len or 0.0))
+        if body_size > 0.02:
+            # Slow-decaying max: tracks the full body size, ignores turning sideways.
             if self._sw_ref is None:
-                self._sw_ref = shoulder_width
+                self._sw_ref = body_size
             else:
-                self._sw_ref = max(shoulder_width, self._sw_ref * 0.999)
+                self._sw_ref = max(body_size, self._sw_ref * 0.999)
 
         # Rule 2: Distance-based mode switching & grimace_score gating
         detection_mode = self._select_detection_mode(smoothed, shoulder_width)
@@ -451,15 +503,55 @@ class VisionAnomalyEngine:
             if self._last_valid_ts is not None
             else 0.0
         )
-        if self._prev_midpoint is not None and valid_dt > 1e-4:
-            disp = math.hypot(mx - self._prev_midpoint[0], my - self._prev_midpoint[1])
-            raw_vel = (disp / valid_dt) * self.config.velocity_scale * self._scale_factor()
-            movement_velocity = round(_clamp(raw_vel, 0.0, 1.0), 3)
+        k = self.config.velocity_scale * self._scale_factor()
+        # Motion uses the RAW shoulder midpoint with a light time-based filter (tau 0.08 s).
+        # The frame-count moving average above is for drawing/posture; at 10-15 fps it
+        # spans ~0.4 s and flattens fast thrashing to almost nothing.
+        raw_mx = (landmarks[LEFT_SHOULDER].x + landmarks[RIGHT_SHOULDER].x) * 0.5
+        raw_my = (landmarks[LEFT_SHOULDER].y + landmarks[RIGHT_SHOULDER].y) * 0.5
+        if self.config.smoothing_window <= 1 or self._ema_m is None or valid_dt <= 0:
+            self._ema_m = (raw_mx, raw_my)
+            self._ema_still = (raw_mx, raw_my)
         else:
-            movement_velocity = 0.0
-
-        self._prev_midpoint = (mx, my)
+            a = 1.0 - math.exp(-valid_dt / 0.08)
+            self._ema_m = (self._ema_m[0] + a * (raw_mx - self._ema_m[0]), self._ema_m[1] + a * (raw_my - self._ema_m[1]))
+            # Stillness doesn't need a fast reaction; a 0.25 s filter rejects heavy jitter.
+            b = 1.0 - math.exp(-valid_dt / 0.25)
+            es = self._ema_still or (raw_mx, raw_my)
+            self._ema_still = (es[0] + b * (raw_mx - es[0]), es[1] + b * (raw_my - es[1]))
+        emx, emy = self._ema_m
+        smx, smy = self._ema_still
+        # Path speed this frame (feeds "activity"; turnarounds of thrashing are averaged out).
+        if self._prev_midpoint is not None and valid_dt > 1e-4:
+            disp = math.hypot(emx - self._prev_midpoint[0], emy - self._prev_midpoint[1])
+            path_speed = (disp / valid_dt) * k
+        else:
+            path_speed = 0.0
+        self._prev_midpoint = (emx, emy)
         self._last_valid_ts = timestamp_sec
+
+        self._speed_hist.append((timestamp_sec, path_speed))
+        while self._speed_hist and self._speed_hist[0][0] < timestamp_sec - self.config.activity_window_sec:
+            self._speed_hist.popleft()
+        activity = sum(v for _, v in self._speed_hist) / len(self._speed_hist)
+        movement_velocity = round(_clamp(activity, 0.0, 1.0), 3)
+
+        # Net displacement over ~0.5 s: jitter averages out, real movement doesn't.
+        self._m_hist.append((timestamp_sec, smx, smy))
+        while len(self._m_hist) > 2 and self._m_hist[1][0] <= timestamp_sec - self.config.motion_window_sec:
+            self._m_hist.popleft()
+        t0, x0, y0 = self._m_hist[0]
+        span = timestamp_sec - t0
+        # Need a reasonable span: dividing jitter by a tiny span fakes motion.
+        min_span = min(0.2, self.config.motion_window_sec * 0.4)
+        if span >= min_span:
+            self._moving_vel = _clamp(math.hypot(smx - x0, smy - y0) / span * k, 0.0, 1.0)
+        elif span > 1e-4 and self.config.smoothing_window <= 1:
+            self._moving_vel = _clamp(math.hypot(smx - x0, smy - y0) / span * k, 0.0, 1.0)
+        self._limb_vel = self._limb_motion(landmarks, timestamp_sec, valid_dt, k)
+        # "Moving" = shoulders OR a visible hand/head moved (limbs weighted 0.6: they
+        # naturally move further than the torso for the same effort).
+        moving_vel = max(self._moving_vel, self._limb_vel)
 
         # Rule 3: 30s sliding-window rolling mean, std, and safe z-score
         self._velocity_window.append((timestamp_sec, movement_velocity))
@@ -486,6 +578,10 @@ class VisionAnomalyEngine:
 
         # Torso angle from vertical (needs hips) and knees past the bed edge
         self._torso_angle = self._compute_torso_angle(smoothed, (mx, my))
+        if self._upright_confirmed(self.config.upright_torso_deg):
+            self._last_upright_ts = timestamp_sec
+            if not in_bed_zone and movement_velocity >= 0.15:
+                self._last_walk_outside_ts = timestamp_sec
         self._knee_out = any(
             (k := smoothed.get(idx)) is not None
             and k.visibility >= 0.5
@@ -495,9 +591,9 @@ class VisionAnomalyEngine:
 
         # Stillness timer with hysteresis (< 0.03 increments, >= 0.08 resets)
         step_dt = valid_dt if valid_dt > 0 else dt
-        if movement_velocity < self.config.stillness_enter_vel:
+        if moving_vel < self.config.stillness_enter_vel:
             self._stillness_sec += step_dt
-        elif movement_velocity >= self.config.stillness_reset_vel:
+        elif moving_vel >= self.config.stillness_reset_vel:
             self._stillness_sec = 0.0
 
         # Track drop latch for BED_FALL
@@ -505,13 +601,21 @@ class VisionAnomalyEngine:
         if vertical_drop > drop_threshold:
             if self._recent_drop_ts is None:
                 self._drop_magnitude = 0.0  # new episode
+                self._fall_vetoed = False
+                # A controlled sit-down: was walking upright outside the bed just before.
+                self._drop_was_sit_down = (
+                    self._last_walk_outside_ts is not None
+                    and timestamp_sec - self._last_walk_outside_ts <= 5.0
+                    and self._last_upright_ts is not None
+                    and timestamp_sec - self._last_upright_ts <= 1.5
+                )
             self._recent_drop_ts = timestamp_sec
             self._walking_outside_sec = 0.0
             self._drop_magnitude = max(self._drop_magnitude, vertical_drop)
 
         if in_bed_zone:
             self._walking_outside_sec = 0.0
-            if self._recent_drop_ts is not None and movement_velocity >= 0.08:
+            if self._recent_drop_ts is not None and moving_vel >= 0.08:
                 self._recent_drop_ts = None
         else:
             if movement_velocity >= 0.15:
@@ -529,26 +633,47 @@ class VisionAnomalyEngine:
             self._recent_drop_ts = None
 
         # Track thrashing / agitation durations
-        if movement_velocity > self.config.agitation_velocity_threshold:
-            self._agitation_sec += step_dt
-        elif movement_velocity < 0.55:
-            self._agitation_sec = 0.0
+        # Agitation: seconds of clear activity in the last 12 s (bursts and lulls both count
+        # as one episode), and it must have peaked above the spec's 0.75 at least once.
+        self._act_hist.append((timestamp_sec, movement_velocity, step_dt))
+        while self._act_hist and self._act_hist[0][0] < timestamp_sec - self.config.agitation_window_sec:
+            self._act_hist.popleft()
+        active_time = sum(d for _, a, d in self._act_hist if a > self.config.agitation_active_level)
+        peak = max(a for _, a, _ in self._act_hist)
+        self._agitation_sec = active_time if peak > self.config.agitation_velocity_threshold else 0.0
 
         if velocity_z_score > self.config.thrashing_z_threshold:
             self._high_z_sec += step_dt
         elif velocity_z_score <= 2.0:
             self._high_z_sec = 0.0
 
-        # Track nose-to-shoulder gap for SILENT_SLUMP
-        head_neck_gap = my - nose.y
+        # Track nose-to-shoulder gap for SILENT_SLUMP, along the body's own axis when the
+        # hips are visible (so lying down, which rotates the whole body, is not a "head
+        # drop"), in body-size units so near and far cameras behave the same.
+        body = self._sw_ref or max(shoulder_width, 0.05)
+        if self._torso_len and self._torso_len > 1e-3:
+            hx = (smoothed[LEFT_HIP].x + smoothed[RIGHT_HIP].x) * 0.5
+            hy = (smoothed[LEFT_HIP].y + smoothed[RIGHT_HIP].y) * 0.5
+            ax, ay = (mx - hx) / self._torso_len, (my - hy) / self._torso_len  # hips -> shoulders
+            head_neck_gap = ((nose.x - mx) * ax + (nose.y - my) * ay) / body
+        else:
+            head_neck_gap = (my - nose.y) / body
+        lying_down = self._torso_angle is not None and self._torso_angle >= 50.0
+        # Smooth the gap (0.2 s): a jittery nose must not look like a head drop.
+        if self._gap_ema is None or valid_dt <= 0 or self.config.smoothing_window <= 1:
+            self._gap_ema = head_neck_gap
+        else:
+            g = 1.0 - math.exp(-valid_dt / 0.2)
+            self._gap_ema += g * (head_neck_gap - self._gap_ema)
+        head_neck_gap = self._gap_ema
         self._gap_window.append((timestamp_sec, head_neck_gap))
         while self._gap_window and self._gap_window[0][0] < (timestamp_sec - 1.5):
             self._gap_window.popleft()
 
         if (
             in_bed_zone
-            and head_neck_gap > 0.05
-            and movement_velocity >= 0.04
+            and head_neck_gap > 0.25
+            and moving_vel >= 0.04
             and not self._slump_latched_in_bed
         ):
             if self._baseline_head_neck_gap is None:
@@ -559,31 +684,30 @@ class VisionAnomalyEngine:
                 )
 
         max_recent_gap = max(item[1] for item in self._gap_window)
-        if in_bed_zone:
-            gap_collapsed_recent = (max_recent_gap - head_neck_gap) > self.config.slump_drop_threshold
+        # Thresholds were in frame units at the reference body size; convert to body units.
+        gap_thr = self.config.slump_drop_threshold / self.config.reference_shoulder_width
+        drop_thr = self.config.slump_vertical_drop_threshold / self.config.reference_shoulder_width
+        if in_bed_zone and not lying_down:
+            gap_collapsed_recent = (max_recent_gap - head_neck_gap) > gap_thr
             gap_collapsed_baseline = (
                 self._baseline_head_neck_gap is not None
-                and (self._baseline_head_neck_gap - head_neck_gap) > self.config.slump_drop_threshold
+                and (self._baseline_head_neck_gap - head_neck_gap) > gap_thr
                 and head_neck_gap < self._baseline_head_neck_gap * 0.65
             )
-            if (
-                gap_collapsed_recent
-                or gap_collapsed_baseline
-                or vertical_drop > self.config.slump_vertical_drop_threshold
-            ):
+            if gap_collapsed_recent or gap_collapsed_baseline or vertical_drop / body > drop_thr:
                 self._slump_latched_in_bed = True
-            elif movement_velocity >= self.config.stillness_reset_vel and (
+            elif moving_vel >= self.config.stillness_reset_vel and (
                 self._baseline_head_neck_gap is None
                 or head_neck_gap >= self._baseline_head_neck_gap * 0.8
             ):
                 self._slump_latched_in_bed = False
-        else:
+        elif not in_bed_zone or lying_down and moving_vel >= self.config.stillness_reset_vel:
             self._slump_latched_in_bed = False
 
         # Contactless breathing: only meaningful while the patient is still.
         breath = self._update_breathing(
             timestamp_sec,
-            movement_velocity,
+            moving_vel,
             breathing_sample if breathing_sample is not None else (landmarks[LEFT_SHOULDER].y + landmarks[RIGHT_SHOULDER].y) * 0.5,
         )
 
@@ -591,7 +715,8 @@ class VisionAnomalyEngine:
         if self.config.exit_warning and in_bed_zone and self._exit_posture(mx):
             self._exit_sec += step_dt
         else:
-            self._exit_sec = 0.0
+            # Drain rather than reset: one noisy frame shouldn't restart the 1 s hold.
+            self._exit_sec = max(0.0, self._exit_sec - 2.0 * step_dt)
 
         # Rule 4: Posture & Event Classification
         posture_anomaly, anomaly_type = self._classify_state(
@@ -627,7 +752,9 @@ class VisionAnomalyEngine:
             status="OK",
             detection_mode=detection_mode,
             camera_mode=self.config.camera_mode,
-            movement_velocity=movement_velocity,
+            # Reported movement includes hands/head, so the pipeline's Stimulus Check
+            # (>= 0.08 = responded) sees a hand moving. Agitation/walking use the torso.
+            movement_velocity=round(max(movement_velocity, self._limb_vel), 3),
             velocity_z_score=round(velocity_z_score, 3),
             posture_anomaly=posture_anomaly,
             anomaly_type=anomaly_type,
@@ -652,6 +779,34 @@ class VisionAnomalyEngine:
 
     # ------------------------------------------------------------------ v2 helpers
 
+    def _limb_motion(
+        self, landmarks: dict[int, LandmarkPoint], ts: float, dt: float, k: float
+    ) -> float:
+        """Net movement (over the motion window) of the nose and any visible wrist."""
+        best = 0.0
+        for idx in (NOSE, LEFT_WRIST, RIGHT_WRIST):
+            pt = landmarks.get(idx)
+            if pt is None or pt.visibility < 0.5:
+                self._limb_ema.pop(idx, None)
+                self._limb_hist.pop(idx, None)
+                continue
+            prev = self._limb_ema.get(idx)
+            if prev is None or dt <= 0 or self.config.smoothing_window <= 1:
+                cur = (pt.x, pt.y)
+            else:
+                a = 1.0 - math.exp(-dt / 0.1)
+                cur = (prev[0] + a * (pt.x - prev[0]), prev[1] + a * (pt.y - prev[1]))
+            self._limb_ema[idx] = cur
+            hist = self._limb_hist.setdefault(idx, deque())
+            hist.append((ts, cur[0], cur[1]))
+            while len(hist) > 2 and hist[1][0] <= ts - self.config.limb_window_sec:
+                hist.popleft()
+            t0, x0, y0 = hist[0]
+            span = ts - t0
+            if span >= self.config.limb_window_sec * 0.6:
+                best = max(best, math.hypot(cur[0] - x0, cur[1] - y0) / span * k * 0.6)
+        return _clamp(best, 0.0, 1.0)
+
     def _scale_factor(self) -> float:
         """How much to scale frame-unit motion to the reference body size."""
         if not self.config.body_relative_motion or not self._sw_ref:
@@ -664,7 +819,8 @@ class VisionAnomalyEngine:
         if not self.config.body_relative_motion or not self._sw_ref:
             return base
         scaled = base * self._sw_ref / self.config.reference_shoulder_width
-        return _clamp(scaled, self.config.min_drop_threshold, base)
+        # Scale both ways: a close-up (big) person must drop further in frame terms.
+        return _clamp(scaled, self.config.min_drop_threshold, 0.45)
 
     def _compute_torso_angle(
         self, smoothed: dict[int, LandmarkPoint], midpoint: tuple[float, float]
@@ -679,8 +835,19 @@ class VisionAnomalyEngine:
             return None
         return math.degrees(math.atan2(abs(dx), abs(dy)))
 
+    def _upright_confirmed(self, max_deg: float) -> bool:
+        """Sitting/standing upright, not lying. Needs the hips. A body lying seen from the
+        foot of the bed also looks 'vertical', but its torso is foreshortened, so require
+        a full-length torso (at least 0.9x the current shoulder width)."""
+        return (
+            self._torso_angle is not None
+            and self._torso_len is not None
+            and self._torso_angle <= max_deg
+            and self._torso_len >= 0.9 * self._shoulder_width
+        )
+
     def _exit_posture(self, mx: float) -> bool:
-        if self._torso_angle is None or self._torso_angle > self.config.upright_torso_deg:
+        if not self._upright_confirmed(self.config.upright_torso_deg):
             return False
         if self._stillness_sec >= 10.0:  # sitting quietly at the edge for a while = resting
             return False
@@ -755,12 +922,8 @@ class VisionAnomalyEngine:
         bed_id: str | None,
     ) -> TelemetryFrame:
         # Clear smoothing buffers so re-acquired pose does not compute bogus velocity spikes
-        for buf in self._smooth_buffers.values():
-            buf.clear()
-        self._prev_midpoint = None
-        self._last_valid_ts = None
-        self._respiration.reset()
-        self._exit_sec = 0.0
+        # Motion history is kept through brief dropouts; process() resets it if the pose
+        # stays lost for more than 0.5 s. The exit timer and moving speed are held too.
 
         # A patient who just fell out of the bed box very often drops out of view
         # (behind the bed, below the frame). Losing the pose right after a drop is
@@ -782,7 +945,9 @@ class VisionAnomalyEngine:
         posture_anomaly, anomaly_type = "NORMAL", "NORMAL"
         if fall_latched:
             posture_anomaly = "BED_EXIT"
-            if self._stillness_sec >= self.config.bed_fall_stillness_sec:
+            # Same chair check as a visible frame: a dropped frame must not turn
+            # "sitting on a chair" into a fall.
+            if self._stillness_sec >= self.config.bed_fall_stillness_sec and not self._fall_vetoed:
                 anomaly_type = "BED_FALL"
         elif self._last_in_bed_zone and self._stillness_sec >= self.config.slump_stillness_sec and (
             self._slump_latched_in_bed or self.config.stillness_in_bed_triggers_slump
@@ -919,6 +1084,16 @@ class VisionAnomalyEngine:
         if not in_bed_zone and (
             vertical_drop > self._drop_threshold() or self._recent_drop_ts is not None
         ):
+            self._fall_vetoed = (
+                self._drop_was_sit_down
+                and self._upright_confirmed(self.config.upright_fall_veto_deg)
+                and not lying_on_floor
+                and self._drop_magnitude <= 1.6 * (self._sw_ref or self.config.reference_shoulder_width)
+            )
+            if self._fall_vetoed:
+                # Walked to a chair and sat down upright: not a fall. (Falling or sliding
+                # OUT OF BED never matches this, even if the patient ends up sitting.)
+                return "BED_EXIT", "NORMAL"
             if self._stillness_sec >= self.config.bed_fall_stillness_sec and self._recent_drop_ts is not None:
                 return ("LYING_ON_FLOOR" if lying_on_floor else "BED_EXIT"), "BED_FALL"
             return ("LYING_ON_FLOOR" if lying_on_floor else "BED_EXIT"), "NORMAL"
