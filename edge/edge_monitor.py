@@ -27,8 +27,12 @@ from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision as mp_vision
 
 from anomaly_engine import (
+    LEFT_HIP,
+    LEFT_KNEE,
     LEFT_SHOULDER,
     NOSE,
+    RIGHT_HIP,
+    RIGHT_KNEE,
     RIGHT_SHOULDER,
     UPPER_BODY_CONNECTIONS,
     UPPER_BODY_INDICES,
@@ -42,6 +46,77 @@ from anomaly_engine import (
 
 DEFAULT_MODEL_PATH = Path(__file__).resolve().parent / "models" / "pose_landmarker_lite.task"
 RESOLUTION_LADDER: tuple[tuple[int, int], ...] = ((640, 480), (480, 360), (320, 240))
+KNEE_CONNECTIONS: tuple[tuple[int, int], ...] = ((LEFT_HIP, LEFT_KNEE), (RIGHT_HIP, RIGHT_KNEE))
+LOW_LIGHT_MEAN = 70.0  # mean grey level below which the frame is enhanced
+
+
+def enhance_low_light(bgr_frame: np.ndarray, clahe: Any) -> tuple[np.ndarray, bool]:
+    """Dim ward / night light: boost local contrast (CLAHE on lightness) before pose.
+
+    Returns (frame_for_pose, boosted). Cheap: one colour conversion + CLAHE.
+    """
+    small = cv2.resize(bgr_frame, (64, 48), interpolation=cv2.INTER_AREA)
+    if float(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).mean()) >= LOW_LIGHT_MEAN:
+        return bgr_frame, False
+    lab = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2LAB)
+    l_chan, a_chan, b_chan = cv2.split(lab)
+    l_chan = clahe.apply(l_chan)
+    return cv2.cvtColor(cv2.merge((l_chan, a_chan, b_chan)), cv2.COLOR_LAB2BGR), True
+
+
+class ChestMotionSampler:
+    """Breathing signal from video: vertical optical flow in a chest patch.
+
+    The patch sits just below the shoulders (between them, ~0.6 shoulder-widths tall).
+    Its mean vertical flow per frame, normalised by patch height and summed over time,
+    rises and falls with each breath. Farneback on a 48x40 patch costs ~1 ms on CPU.
+    """
+
+    PATCH = (48, 40)
+
+    def __init__(self) -> None:
+        self._prev_gray: np.ndarray | None = None
+        self._position = 0.0
+        self.last_roi: tuple[int, int, int, int] | None = None
+
+    def reset(self) -> None:
+        self._prev_gray = None
+        self._position = 0.0
+        self.last_roi = None
+
+    def sample(self, bgr_frame: np.ndarray, landmarks: dict[int, LandmarkPoint]) -> float | None:
+        ls, rs = landmarks.get(LEFT_SHOULDER), landmarks.get(RIGHT_SHOULDER)
+        gray = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2GRAY)
+        if not (ls and rs and ls.visibility >= 0.5 and rs.visibility >= 0.5):
+            self._prev_gray = gray
+            self.last_roi = None
+            return None
+        h, w = gray.shape[:2]
+        x_left, x_right = sorted((ls.x * w, rs.x * w))
+        sw_px = x_right - x_left
+        if sw_px < 12:
+            self._prev_gray = gray
+            self.last_roi = None
+            return None
+        top = (ls.y + rs.y) * 0.5 * h + sw_px * 0.05
+        x1 = int(max(0, x_left + sw_px * 0.15))
+        x2 = int(min(w, x_right - sw_px * 0.15))
+        y1 = int(max(0, top))
+        y2 = int(min(h, top + sw_px * 0.6))
+        if x2 - x1 < 8 or y2 - y1 < 8:
+            self._prev_gray = gray
+            self.last_roi = None
+            return None
+        self.last_roi = (x1, y1, x2, y2)
+        value: float | None = None
+        if self._prev_gray is not None and self._prev_gray.shape == gray.shape:
+            prev_patch = cv2.resize(self._prev_gray[y1:y2, x1:x2], self.PATCH, interpolation=cv2.INTER_AREA)
+            cur_patch = cv2.resize(gray[y1:y2, x1:x2], self.PATCH, interpolation=cv2.INTER_AREA)
+            flow = cv2.calcOpticalFlowFarneback(prev_patch, cur_patch, None, 0.5, 2, 9, 2, 5, 1.1, 0)
+            self._position += float(np.median(flow[..., 1])) / self.PATCH[1]
+            value = self._position
+        self._prev_gray = gray
+        return value
 
 
 def build_sensor_ws_url(ws_url: str, bed_id: str) -> str:
@@ -361,6 +436,8 @@ def render_frame(
     ws_connected: bool,
     stimulus_banner: dict[str, Any] | None,
     drag_rect: tuple[tuple[int, int], tuple[int, int]] | None,
+    low_light: bool = False,
+    chest_roi: tuple[int, int, int, int] | None = None,
 ) -> np.ndarray:
     """Draw bed box, upper-body skeleton, and live clinical HUD onto frame."""
     h, w = bgr_frame.shape[:2]
@@ -400,6 +477,14 @@ def render_frame(
                     cv2.LINE_AA,
                 )
 
+        for a_idx, b_idx in KNEE_CONNECTIONS:
+            pa, pb = landmarks.get(a_idx), landmarks.get(b_idx)
+            if pa and pb and pa.visibility >= 0.5 and pb.visibility >= 0.5:
+                cv2.line(canvas, (int(pa.x * w), int(pa.y * h)), (int(pb.x * w), int(pb.y * h)),
+                         (180, 150, 60), 2, cv2.LINE_AA)
+        if chest_roi is not None:
+            cv2.rectangle(canvas, chest_roi[:2], chest_roi[2:], (200, 120, 255), 1)
+
         for idx in UPPER_BODY_INDICES:
             pt = landmarks.get(idx)
             if pt and pt.visibility >= 0.4:
@@ -412,7 +497,7 @@ def render_frame(
             cv2.circle(canvas, (mx, my), 7, (255, 90, 220), -1, cv2.LINE_AA)
 
     # Top status HUD bar
-    cv2.rectangle(canvas, (0, 0), (w, 72), (18, 22, 30), -1)
+    cv2.rectangle(canvas, (0, 0), (w, 92), (18, 22, 30), -1)
     tier_color = (
         (60, 220, 120)
         if telemetry.anomaly_type == "NORMAL" and telemetry.posture_anomaly == "NORMAL"
@@ -435,16 +520,50 @@ def render_frame(
     cv2.putText(canvas, line1, (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.50, tier_color, 1, cv2.LINE_AA)
     cv2.putText(canvas, line2, (10, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (220, 225, 235), 1, cv2.LINE_AA)
     cv2.putText(canvas, ws_text, (w - 105, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.50, ws_color, 2, cv2.LINE_AA)
+    if telemetry.respiration_bpm is not None:
+        breath_text = f"BREATH ~{telemetry.respiration_bpm:.0f}/min ({telemetry.breathing_confidence:.0%})"
+        breath_color = (120, 230, 160)
+    elif telemetry.breathing_detected is False:
+        breath_text = "BREATH: no motion seen (check)"
+        breath_color = (60, 120, 255)
+    else:
+        breath_text = "BREATH: measuring (hold still)"
+        breath_color = (160, 170, 190)
+    conf_text = f"conf {telemetry.event_confidence:.0%}" if telemetry.event_confidence is not None else ""
+    torso_text = f"torso {telemetry.torso_angle_deg:.0f}deg" if telemetry.torso_angle_deg is not None else "torso ?"
+    cv2.putText(canvas, breath_text, (10, 66), cv2.FONT_HERSHEY_SIMPLEX, 0.44, breath_color, 1, cv2.LINE_AA)
+    cv2.putText(
+        canvas,
+        f"{torso_text}  {conf_text}  {'LOW-LIGHT BOOST' if low_light else ''}",
+        (260, 66),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.42,
+        (200, 205, 215),
+        1,
+        cv2.LINE_AA,
+    )
     cv2.putText(
         canvas,
         "Keys: [s]keleton [m]ode [c]ustom [b]ed-reset [q]uit",
-        (10, 66),
+        (10, 86),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.38,
         (150, 160, 180),
         1,
         cv2.LINE_AA,
     )
+
+    alert_labels = {
+        "BED_FALL": ("BED FALL", (30, 30, 220)),
+        "BED_EXIT_ATTEMPT": ("BED EXIT ATTEMPT - GO TO BEDSIDE", (0, 140, 255)),
+        "AGITATION": ("AGITATION", (30, 60, 220)),
+        "SILENT_SLUMP": ("SILENT SLUMP - CHECKING PATIENT", (0, 170, 230)),
+    }
+    if telemetry.anomaly_type in alert_labels and stimulus_banner is None:
+        label, color = alert_labels[telemetry.anomaly_type]
+        cv2.rectangle(canvas, (10, h - 54), (w - 10, h - 10), color, -1)
+        cv2.putText(canvas, f"{label}  {conf_text}", (18, h - 26), cv2.FONT_HERSHEY_SIMPLEX, 0.62,
+                    (255, 255, 255), 2, cv2.LINE_AA)
 
     if stimulus_banner is not None:
         cv2.rectangle(canvas, (10, h - 54), (w - 10, h - 10), (20, 110, 235), -1)
@@ -551,6 +670,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Treat ANY 10 s of stillness in bed as SILENT_SLUMP (no head drop needed). "
         "Easier to demo; off by default to match the spec.",
     )
+    parser.add_argument("--no-exit-warning", action="store_true", help="Disable the BED_EXIT_ATTEMPT early warning.")
+    parser.add_argument("--no-breathing", action="store_true", help="Disable the chest-motion breathing estimate.")
+    parser.add_argument("--no-low-light-boost", action="store_true", help="Disable automatic dim-light enhancement.")
     return parser.parse_args(argv)
 
 
@@ -587,10 +709,15 @@ def main(argv: list[str] | None = None) -> int:
             config=EngineConfig(
                 camera_mode=args.camera_mode,
                 stillness_in_bed_triggers_slump=args.slump_on_stillness,
+                exit_warning=not args.no_exit_warning,
+                breathing=not args.no_breathing,
             ),
         )
         grimace_estimator = FacialGrimaceEstimator()
         drawer = InteractiveBedDrawer(engine)
+        chest_sampler = ChestMotionSampler()
+        clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+        low_light = False
 
         record_fh = Path(args.record).open("w", encoding="utf-8") if args.record else None
         skeleton_only = args.skeleton_only
@@ -619,8 +746,12 @@ def main(argv: list[str] | None = None) -> int:
                 now_mono = time.monotonic()
                 ts_ms = int(now_mono * 1000)
 
-                raw_landmarks = tracker.detect(frame, ts_ms)
+                pose_frame = frame
+                if not args.no_low_light_boost:
+                    pose_frame, low_light = enhance_low_light(frame, clahe)
+                raw_landmarks = tracker.detect(pose_frame, ts_ms)
                 landmark_map = extract_landmark_map(raw_landmarks)
+                breathing_sample = None if args.no_breathing else chest_sampler.sample(pose_frame, landmark_map)
 
                 facial_grimace: float | None = None
                 if args.camera_mode == "webcam_with_mic" and landmark_map:
@@ -635,6 +766,7 @@ def main(argv: list[str] | None = None) -> int:
                     now_wall,
                     facial_grimace=facial_grimace,
                     bed_id=args.bed_id,
+                    breathing_sample=breathing_sample,
                 )
 
                 # Emit telemetry 2-5 times/sec
@@ -682,7 +814,7 @@ def main(argv: list[str] | None = None) -> int:
                         else None
                     )
                     rendered = render_frame(
-                        frame,
+                        pose_frame,
                         landmark_map,
                         telemetry,
                         engine.bed_box,
@@ -692,6 +824,8 @@ def main(argv: list[str] | None = None) -> int:
                         ws_connected=sender.connected,
                         stimulus_banner=sender.get_active_stimulus(),
                         drag_rect=drag_rect,
+                        low_light=low_light,
+                        chest_roi=chest_sampler.last_roi,
                     )
                     cv2.imshow(win_name, rendered)
                     key = cv2.waitKey(1) & 0xFF

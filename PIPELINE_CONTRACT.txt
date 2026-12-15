@@ -27,6 +27,13 @@ Payload. The first 4 numbers are REQUIRED. Everything else is optional (V2):
   "in_bed_zone": false,
   "stillness_sec": 8,
   "anomaly_type": "BED_FALL",    NORMAL | BED_FALL | SILENT_SLUMP | AGITATION | UNRESPONSIVE
+                                 | BED_EXIT_ATTEMPT (early warning, before a fall)
+  "posture_anomaly": "LYING_ON_FLOOR",  NORMAL | BED_EXIT | THRASHING | RESTRICTED_GUARDING |
+                                 SLUMP | LYING_ON_FLOOR | SITTING_UP | EDGE_OF_BED
+  "respiration_bpm": 14.2,       camera breathing estimate (only while the patient is still)
+  "breathing_confidence": 0.8,   0-1
+  "breathing_detected": false,   only sent when the camera is sure it sees NO breathing motion
+  "event_confidence": 0.75,      0-1, how sure the engine is about anomaly_type
   "stimulus_result": "RESPONDED",  only during a check: RESPONDED | NO_RESPONSE
   "bed_id": "BED-04"             optional, overrides ?bedId=
 }
@@ -73,8 +80,14 @@ Message types (field "type"):
   "bedtime"         { settings: {mode, start, end}, active }
   "funnel"          { funnel: rawEvents, suppressedByBedtime, stimulusChecks,
                       resolvedByStimulus, escalatedNoResponse, nurseAlerts,
+                      bedExitWarnings (falls caught BEFORE they happened),
                       acknowledged, medianAckSec }
   "acknowledged"    { decisionId, bedId, ackSec }
+
+ALERT TEXT FALLBACK: Gemini -> Gemma 4 (Adaption Labs) -> local template. Gemini gets
+8 s; on a quota/rate-limit error (429) it is skipped for 60 s. Every "gemini" message's
+result says who wrote it: result.provider = "gemini" | "gemma" | "local", plus
+result.model and result.fallbackReason. Show a small "via Gemma" tag when it isn't Gemini.
 
 IMPORTANT: the pipeline already calls Gemini for every decision. Show the "gemini"
 messages; don't call /api/triage/gemini again from the dashboard, or every alert
@@ -99,7 +112,9 @@ on the viewer socket, exactly as the spec describes.
   BED_FALL                                   -> CRITICAL  (siren + voice instantly)
   UNRESPONSIVE / no response in 8 s          -> CRITICAL
   movement_velocity > 0.85 for >= 10 s       -> CRITICAL  (no mic needed)
-  AGITATION                                  -> HIGH      (Gemini PAINAD-informed alert)
+  AGITATION                                  -> HIGH      (PAINAD-informed alert)
+  BED_EXIT_ATTEMPT                           -> HIGH      ("may be getting out of bed", BEFORE a fall)
+  RESTRICTED_GUARDING posture for >= 10 s    -> MEDIUM    (possible pain guarding)
   SILENT_SLUMP, daytime                      -> Stimulus Check, then LOW or CRITICAL
   SILENT_SLUMP, Bedtime Mode                 -> logged as sleep, no alert
   unlabelled readings                        -> old 4-number rules (LOW/MEDIUM/HIGH)
@@ -120,6 +135,8 @@ returns to normal or 30 s pass.
 5. SETTINGS (.env)
 ------------------
   LOCAL_SIREN=off        stop the server siren (e.g. while coding)
-  PIPELINE_GEMINI=off    pipeline makes no Gemini calls
+  PIPELINE_GEMINI=off    pipeline makes no AI calls (local template text only)
+  GEMMA_FALLBACK=off     skip the Gemma fallback (Gemini -> local template)
+  GEMMA_MODEL=gemma-4-31b-it   bigger Gemma (default gemma-4-26b-a4b-it, faster)
   TELEMETRY_PORT=8000    extra socket port ("off" to disable)
   VIGILE_BEDS=BED-04,BED-07   beds whose phrases get prewarmed

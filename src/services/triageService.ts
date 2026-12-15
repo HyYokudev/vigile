@@ -3,6 +3,7 @@ import type {
   AnomalyType,
   AudioPitchAssessment,
   CameraMode,
+  PostureLabel,
   ClassifierResult,
   StimulusResult,
   CriticalBackgroundLog,
@@ -182,6 +183,17 @@ const VALID_ANOMALY_TYPES = new Set<AnomalyType>([
   'SILENT_SLUMP',
   'AGITATION',
   'UNRESPONSIVE',
+  'BED_EXIT_ATTEMPT',
+]);
+const VALID_POSTURES = new Set<PostureLabel>([
+  'NORMAL',
+  'BED_EXIT',
+  'THRASHING',
+  'RESTRICTED_GUARDING',
+  'SLUMP',
+  'LYING_ON_FLOOR',
+  'SITTING_UP',
+  'EDGE_OF_BED',
 ]);
 const VALID_CAMERA_MODES = new Set<CameraMode>(['cctv_vision_only', 'webcam_with_mic']);
 const VALID_STIMULUS_RESULTS = new Set<StimulusResult>(['PENDING', 'RESPONDED', 'NO_RESPONSE']);
@@ -239,6 +251,32 @@ function validateV2Fields(obj: Record<string, unknown>): Partial<EdgeSignalPaylo
       return 'stimulus_result must be PENDING, RESPONDED, or NO_RESPONSE.';
     }
     out.stimulus_result = label as StimulusResult;
+  }
+  if (obj.posture_anomaly !== undefined && obj.posture_anomaly !== null) {
+    const label =
+      typeof obj.posture_anomaly === 'string' ? obj.posture_anomaly.trim().toUpperCase() : '';
+    // Unknown posture labels are ignored rather than rejecting the whole reading.
+    if (VALID_POSTURES.has(label as PostureLabel)) out.posture_anomaly = label as PostureLabel;
+  }
+  for (const key of ['breathing_confidence', 'event_confidence'] as const) {
+    const v = obj[key];
+    if (v !== undefined && v !== null) {
+      if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 1) {
+        return `${key} must be a number between 0.0 and 1.0.`;
+      }
+      out[key] = Number(v.toFixed(2));
+    }
+  }
+  if (obj.respiration_bpm !== undefined && obj.respiration_bpm !== null) {
+    const v = obj.respiration_bpm;
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 80) {
+      return 'respiration_bpm must be between 0 and 80 breaths per minute.';
+    }
+    out.respiration_bpm = Number(v.toFixed(1));
+  }
+  if (obj.breathing_detected !== undefined && obj.breathing_detected !== null) {
+    if (typeof obj.breathing_detected !== 'boolean') return 'breathing_detected must be true or false.';
+    out.breathing_detected = obj.breathing_detected;
   }
   if (obj.bed_id !== undefined) {
     if (typeof obj.bed_id !== 'string' || obj.bed_id.trim().length === 0) {
@@ -401,6 +439,16 @@ export function classifyAnomalyEvent(
         bypassCloudLatency: sustainedExtreme,
       };
     }
+    case 'BED_EXIT_ATTEMPT':
+      return {
+        ...base,
+        tier: 'HIGH',
+        discomfortIndex: Math.max(discomfortIndex, 65),
+        summaryReason:
+          'Bed-exit attempt: patient sitting up at the bed edge. Fall risk; go to the bedside before they stand.',
+        requiresGemini: true,
+        bypassCloudLatency: false,
+      };
     case 'SILENT_SLUMP':
       return {
         ...base,
@@ -431,6 +479,16 @@ function describeV2Evidence(signal: EdgeSignalPayload): string[] {
   if (signal.stimulus_result === 'NO_RESPONSE') {
     out.push('Stimulus check: no response in 8s');
   }
+  if (signal.posture_anomaly === 'LYING_ON_FLOOR') {
+    out.push('Posture: Lying flat outside the bed');
+  } else if (signal.posture_anomaly === 'EDGE_OF_BED' || signal.posture_anomaly === 'SITTING_UP') {
+    out.push('Posture: Sitting up at the bed edge');
+  }
+  if (typeof signal.respiration_bpm === 'number' && (signal.breathing_confidence ?? 1) >= 0.5) {
+    out.push(`Breathing motion: ~${Math.round(signal.respiration_bpm)}/min`);
+  } else if (signal.breathing_detected === false) {
+    out.push('Breathing motion: not detected (verify at bedside)');
+  }
   return out;
 }
 
@@ -452,6 +510,24 @@ export function classifyEdgeSignal(signal: EdgeSignalPayload): ClassifierResult 
   const eventResult = classifyAnomalyEvent(signal, discomfortIndex, triggeredSignals);
   if (eventResult) {
     return eventResult;
+  }
+
+  // Pain guarding (vision dataset rule 2): arms held tight to the body with little
+  // movement, sustained. Worth a nurse's look, not an alarm.
+  if (signal.posture_anomaly === 'RESTRICTED_GUARDING' && signal.duration_sec >= 10) {
+    return {
+      tier: 'MEDIUM',
+      discomfortIndex: Math.max(discomfortIndex, 45),
+      triggeredSignals: [
+        `Posture: Guarding (arms held to the body) for ${signal.duration_sec}s`,
+        ...describeV2Evidence(signal),
+        ...triggeredSignals,
+      ],
+      summaryReason: 'Possible pain guarding: arms held tightly to the body with little movement.',
+      classifierSource: 'local-rules-v1',
+      requiresGemini: true,
+      bypassCloudLatency: false,
+    };
   }
 
   // A V2 sensor that explicitly says NORMAL has already judged the posture. A brief

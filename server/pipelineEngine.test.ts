@@ -170,3 +170,13 @@ test('payload bed_id wins over the connection bed id', () => {
   engine.ingest({ ...FALL, bed_id: 'BED-09' }, { bedId: 'BED-04' });
   assert.equal(decisions()[0].bedId, 'BED-09');
 });
+
+test('bed-exit attempt alerts the nurse and counts as a fall-prevention warning', () => {
+  const { engine, decisions, criticals } = setup();
+  engine.ingest({ ...STILL, anomaly_type: 'BED_EXIT_ATTEMPT', posture_anomaly: 'EDGE_OF_BED' }, { bedId: 'BED-04' });
+  const d = decisions()[0];
+  assert.equal(d.tier, 'HIGH');
+  assert.match(d.voiceText ?? '', /getting out of bed/);
+  assert.equal(criticals.length, 0);
+  assert.equal(engine.getFunnel().bedExitWarnings, 1);
+});

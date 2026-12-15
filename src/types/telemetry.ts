@@ -4,7 +4,20 @@ export type AnomalyType =
   | 'BED_FALL'
   | 'SILENT_SLUMP'
   | 'AGITATION'
-  | 'UNRESPONSIVE';
+  | 'UNRESPONSIVE'
+  /** Early warning: sitting up / at the bed edge, about to stand. Fires BEFORE a fall. */
+  | 'BED_EXIT_ATTEMPT';
+
+/** Posture from the vision engine (matches the vision triage dataset's posture_anomaly). */
+export type PostureLabel =
+  | 'NORMAL'
+  | 'BED_EXIT'
+  | 'THRASHING'
+  | 'RESTRICTED_GUARDING'
+  | 'SLUMP'
+  | 'LYING_ON_FLOOR'
+  | 'SITTING_UP'
+  | 'EDGE_OF_BED';
 
 export type CameraMode = 'cctv_vision_only' | 'webcam_with_mic';
 
@@ -30,6 +43,15 @@ export interface EdgeSignalPayload {
   anomaly_type?: AnomalyType;
   stimulus_result?: StimulusResult;
   bed_id?: string;
+  posture_anomaly?: PostureLabel;
+  /** Contactless breathing-rate estimate from chest/shoulder motion (breaths/min). */
+  respiration_bpm?: number;
+  /** 0-1 confidence of the breathing estimate. */
+  breathing_confidence?: number;
+  /** false = no breathing motion found with enough confidence to say so. */
+  breathing_detected?: boolean;
+  /** 0-1 confidence of the current anomaly label. */
+  event_confidence?: number;
 }
 
 export type TriageTier = 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';

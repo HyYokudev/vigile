@@ -11,6 +11,16 @@ Implements:
    SLUMP / SILENT_SLUMP, RESTRICTED_GUARDING, and NORMAL (never emits UNRESPONSIVE).
 5. Dual payload serialization: full PIPELINE_CONTRACT.txt V2 payload and strict
    vision-only payload.
+
+Upgrades (v2 of the engine):
+6. Body-relative motion: speed and drop thresholds scale with the patient's shoulder
+   width, so the same thresholds work for a close webcam and a far ceiling CCTV.
+7. Fall confirmation by posture: a torso lying flat OUTSIDE the bed box (hips visible)
+   plus stillness is a BED_FALL even if the drop itself was missed.
+8. BED_EXIT_ATTEMPT early warning: sitting upright at the bed edge (or a knee already
+   past the edge) fires BEFORE the fall, so a nurse can get there first.
+9. Contactless breathing-rate estimate (respiration.py) while the patient is still.
+10. event_confidence (0-1) for every non-NORMAL label.
 """
 
 from __future__ import annotations
@@ -20,6 +30,8 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
+
+from respiration import BreathingEstimate, RespirationEstimator
 
 # MediaPipe Pose Landmarker indices
 NOSE = 0
@@ -31,6 +43,8 @@ LEFT_WRIST = 15
 RIGHT_WRIST = 16
 LEFT_HIP = 23
 RIGHT_HIP = 24
+LEFT_KNEE = 25
+RIGHT_KNEE = 26
 
 UPPER_BODY_INDICES: tuple[int, ...] = (
     NOSE,
@@ -45,6 +59,10 @@ UPPER_BODY_INDICES: tuple[int, ...] = (
 )
 
 CORE_INDICES: tuple[int, ...] = (NOSE, LEFT_SHOULDER, RIGHT_SHOULDER)
+# Knees are optional extras (often under a blanket): used only for the bed-exit warning,
+# never for visibility gating.
+KNEE_INDICES: tuple[int, ...] = (LEFT_KNEE, RIGHT_KNEE)
+TRACKED_INDICES: tuple[int, ...] = UPPER_BODY_INDICES + KNEE_INDICES
 
 UPPER_BODY_CONNECTIONS: tuple[tuple[int, int], ...] = (
     (NOSE, LEFT_SHOULDER),
@@ -123,6 +141,17 @@ class EngineConfig:
     stillness_in_bed_triggers_slump: bool = False
     camera_mode: str = "cctv_vision_only"
     custom_landmark_mode: bool = False
+    # v2 upgrades
+    body_relative_motion: bool = True
+    reference_shoulder_width: float = 0.20  # thresholds above were tuned at this width
+    min_drop_threshold: float = 0.10  # floor for the scaled drop threshold (far CCTV)
+    lying_torso_deg: float = 60.0  # torso this far from vertical = lying
+    upright_torso_deg: float = 35.0  # torso this close to vertical = sitting/standing
+    floor_fall_recent_bed_sec: float = 120.0  # lying on floor counts only if in bed recently
+    exit_warning: bool = True
+    exit_edge_margin: float = 0.15  # fraction of bed-box width counted as "the edge"
+    exit_hold_sec: float = 1.0
+    breathing: bool = True
 
 
 @dataclass
@@ -149,6 +178,22 @@ class TelemetryFrame:
     rolling_mean: float = 0.0
     rolling_std: float = 0.0
     bed_id: str | None = None
+    respiration_bpm: float | None = None
+    breathing_confidence: float = 0.0
+    breathing_detected: bool | None = None
+    event_confidence: float | None = None
+    torso_angle_deg: float | None = None
+
+    def _extras(self) -> dict[str, Any]:
+        extra: dict[str, Any] = {}
+        if self.respiration_bpm is not None:
+            extra["respiration_bpm"] = self.respiration_bpm
+            extra["breathing_confidence"] = self.breathing_confidence
+        if self.breathing_detected is not None:
+            extra["breathing_detected"] = self.breathing_detected
+        if self.event_confidence is not None and self.anomaly_type != "NORMAL":
+            extra["event_confidence"] = self.event_confidence
+        return extra
 
     def to_vision_payload(self) -> dict[str, Any]:
         """Strict vision-only JSON payload where grimace_score is null unless FACIAL."""
@@ -166,6 +211,7 @@ class TelemetryFrame:
             "duration_sec": self.duration_sec,
             "anomaly_type": self.anomaly_type,
         }
+        payload.update(self._extras())
         if self.bed_id:
             payload["bed_id"] = self.bed_id
         return payload
@@ -196,6 +242,7 @@ class TelemetryFrame:
             "vision_grimace_score": vision_grimace,
             "status": self.status,
         }
+        payload.update(self._extras())
         if self.bed_id:
             payload["bed_id"] = self.bed_id
         return payload
@@ -228,7 +275,7 @@ def extract_landmark_map(raw_landmarks: Any) -> dict[int, LandmarkPoint]:
 
     if isinstance(raw_landmarks, dict):
         result: dict[int, LandmarkPoint] = {}
-        for idx in UPPER_BODY_INDICES:
+        for idx in TRACKED_INDICES:
             pt = raw_landmarks.get(idx)
             if pt is None:
                 continue
@@ -254,7 +301,7 @@ def extract_landmark_map(raw_landmarks: Any) -> dict[int, LandmarkPoint]:
         return {}
 
     result = {}
-    for idx in UPPER_BODY_INDICES:
+    for idx in TRACKED_INDICES:
         if idx >= length:
             continue
         pt = raw_landmarks[idx]
@@ -284,7 +331,7 @@ class VisionAnomalyEngine:
         self.config = config or EngineConfig()
 
         self._smooth_buffers: dict[int, deque[tuple[float, float]]] = {
-            idx: deque(maxlen=max(1, self.config.smoothing_window)) for idx in UPPER_BODY_INDICES
+            idx: deque(maxlen=max(1, self.config.smoothing_window)) for idx in TRACKED_INDICES
         }
         self._velocity_window: deque[tuple[float, float]] = deque()
         self._midpoint_y_window: deque[tuple[float, float]] = deque()
@@ -309,6 +356,16 @@ class VisionAnomalyEngine:
         self._active_event_key: str | None = None
         self._event_start_ts: float | None = None
 
+        # v2 state
+        self._sw_ref: float | None = None  # robust frontal shoulder width (slow-decay max)
+        self._drop_magnitude: float = 0.0
+        self._last_in_bed_ts: float | None = None
+        self._exit_sec: float = 0.0
+        self._knee_out: bool = False
+        self._torso_angle: float | None = None
+        self._respiration = RespirationEstimator()
+        self._last_breath_eval_ts: float = 0.0
+
     def set_bed_box(self, bed_box: BedBox) -> None:
         self.bed_box = bed_box.normalized()
 
@@ -320,8 +377,13 @@ class VisionAnomalyEngine:
         facial_grimace: float | None = None,
         audio_pitch_hz: int = 0,
         bed_id: str | None = None,
+        breathing_sample: float | None = None,
     ) -> TelemetryFrame:
-        """Process one frame of landmarks and return a TelemetryFrame."""
+        """Process one frame of landmarks and return a TelemetryFrame.
+
+        breathing_sample: optional chest-motion value for this frame (edge_monitor passes
+        integrated chest optical flow). Without it, raw shoulder height is used.
+        """
         landmarks = extract_landmark_map(raw_landmarks)
         dt = (
             max(0.0, min(2.0, timestamp_sec - self._last_signal_ts))
@@ -364,6 +426,12 @@ class VisionAnomalyEngine:
         mx = (ls.x + rs.x) * 0.5
         my = (ls.y + rs.y) * 0.5
         shoulder_width = math.hypot(ls.x - rs.x, ls.y - rs.y)
+        if shoulder_width > 0.02:
+            # Slow-decaying max: tracks the frontal width, ignores turning sideways.
+            if self._sw_ref is None:
+                self._sw_ref = shoulder_width
+            else:
+                self._sw_ref = max(shoulder_width, self._sw_ref * 0.999)
 
         # Rule 2: Distance-based mode switching & grimace_score gating
         detection_mode = self._select_detection_mode(smoothed, shoulder_width)
@@ -385,7 +453,7 @@ class VisionAnomalyEngine:
         )
         if self._prev_midpoint is not None and valid_dt > 1e-4:
             disp = math.hypot(mx - self._prev_midpoint[0], my - self._prev_midpoint[1])
-            raw_vel = (disp / valid_dt) * self.config.velocity_scale
+            raw_vel = (disp / valid_dt) * self.config.velocity_scale * self._scale_factor()
             movement_velocity = round(_clamp(raw_vel, 0.0, 1.0), 3)
         else:
             movement_velocity = 0.0
@@ -413,6 +481,17 @@ class VisionAnomalyEngine:
         # Bed zone check
         in_bed_zone = self.bed_box.contains(mx, my)
         self._last_in_bed_zone = in_bed_zone
+        if in_bed_zone:
+            self._last_in_bed_ts = timestamp_sec
+
+        # Torso angle from vertical (needs hips) and knees past the bed edge
+        self._torso_angle = self._compute_torso_angle(smoothed, (mx, my))
+        self._knee_out = any(
+            (k := smoothed.get(idx)) is not None
+            and k.visibility >= 0.5
+            and not self.bed_box.contains(k.x, k.y)
+            for idx in KNEE_INDICES
+        )
 
         # Stillness timer with hysteresis (< 0.03 increments, >= 0.08 resets)
         step_dt = valid_dt if valid_dt > 0 else dt
@@ -422,9 +501,13 @@ class VisionAnomalyEngine:
             self._stillness_sec = 0.0
 
         # Track drop latch for BED_FALL
-        if vertical_drop > self.config.bed_fall_drop_threshold:
+        drop_threshold = self._drop_threshold()
+        if vertical_drop > drop_threshold:
+            if self._recent_drop_ts is None:
+                self._drop_magnitude = 0.0  # new episode
             self._recent_drop_ts = timestamp_sec
             self._walking_outside_sec = 0.0
+            self._drop_magnitude = max(self._drop_magnitude, vertical_drop)
 
         if in_bed_zone:
             self._walking_outside_sec = 0.0
@@ -497,6 +580,19 @@ class VisionAnomalyEngine:
         else:
             self._slump_latched_in_bed = False
 
+        # Contactless breathing: only meaningful while the patient is still.
+        breath = self._update_breathing(
+            timestamp_sec,
+            movement_velocity,
+            breathing_sample if breathing_sample is not None else (landmarks[LEFT_SHOULDER].y + landmarks[RIGHT_SHOULDER].y) * 0.5,
+        )
+
+        # Bed-exit attempt: upright at the bed edge (or a knee already past it), held.
+        if self.config.exit_warning and in_bed_zone and self._exit_posture(mx):
+            self._exit_sec += step_dt
+        else:
+            self._exit_sec = 0.0
+
         # Rule 4: Posture & Event Classification
         posture_anomaly, anomaly_type = self._classify_state(
             smoothed=smoothed,
@@ -547,7 +643,99 @@ class VisionAnomalyEngine:
             rolling_mean=round(rolling_mean, 4),
             rolling_std=round(rolling_std, 4),
             bed_id=bed_id,
+            respiration_bpm=breath.respiration_bpm,
+            breathing_confidence=breath.confidence,
+            breathing_detected=breath.breathing_detected,
+            event_confidence=self._event_confidence(anomaly_type, posture_anomaly, breath),
+            torso_angle_deg=None if self._torso_angle is None else round(self._torso_angle, 1),
         )
+
+    # ------------------------------------------------------------------ v2 helpers
+
+    def _scale_factor(self) -> float:
+        """How much to scale frame-unit motion to the reference body size."""
+        if not self.config.body_relative_motion or not self._sw_ref:
+            return 1.0
+        return _clamp(self.config.reference_shoulder_width / self._sw_ref, 0.5, 3.0)
+
+    def _drop_threshold(self) -> float:
+        """Spec drop threshold (0.25 of frame) scaled down for small/far patients."""
+        base = self.config.bed_fall_drop_threshold
+        if not self.config.body_relative_motion or not self._sw_ref:
+            return base
+        scaled = base * self._sw_ref / self.config.reference_shoulder_width
+        return _clamp(scaled, self.config.min_drop_threshold, base)
+
+    def _compute_torso_angle(
+        self, smoothed: dict[int, LandmarkPoint], midpoint: tuple[float, float]
+    ) -> float | None:
+        lh = smoothed.get(LEFT_HIP)
+        rh = smoothed.get(RIGHT_HIP)
+        if not (lh and rh and lh.visibility >= 0.5 and rh.visibility >= 0.5):
+            return None
+        dx = (lh.x + rh.x) * 0.5 - midpoint[0]
+        dy = (lh.y + rh.y) * 0.5 - midpoint[1]
+        if math.hypot(dx, dy) < 1e-3:
+            return None
+        return math.degrees(math.atan2(abs(dx), abs(dy)))
+
+    def _exit_posture(self, mx: float) -> bool:
+        if self._torso_angle is None or self._torso_angle > self.config.upright_torso_deg:
+            return False
+        if self._stillness_sec >= 10.0:  # sitting quietly at the edge for a while = resting
+            return False
+        box = self.bed_box
+        margin = (box.x2 - box.x1) * self.config.exit_edge_margin
+        near_edge = mx <= box.x1 + margin or mx >= box.x2 - margin
+        return near_edge or self._knee_out
+
+    def _lying_on_floor(self, in_bed_zone: bool, timestamp_sec: float) -> bool:
+        return (
+            not in_bed_zone
+            and self._torso_angle is not None
+            and self._torso_angle >= self.config.lying_torso_deg
+            and self._last_in_bed_ts is not None
+            and (timestamp_sec - self._last_in_bed_ts) <= self.config.floor_fall_recent_bed_sec
+        )
+
+    def _update_breathing(self, ts: float, velocity: float, sample: float) -> BreathingEstimate:
+        if not self.config.breathing:
+            return BreathingEstimate(None, 0.0, None, 0.0)
+        if velocity >= self.config.stillness_reset_vel:
+            self._respiration.reset()
+            return self._respiration.last
+        self._respiration.add(ts, sample)
+        if ts - self._last_breath_eval_ts >= 0.5:
+            self._last_breath_eval_ts = ts
+            return self._respiration.estimate()
+        return self._respiration.last
+
+    def _event_confidence(self, anomaly: str, posture: str, breath: BreathingEstimate) -> float | None:
+        if anomaly == "NORMAL":
+            return None
+        if anomaly == "BED_FALL":
+            c = 0.55
+            if self._drop_magnitude >= 1.5 * self._drop_threshold():
+                c += 0.15
+            if posture == "LYING_ON_FLOOR" or (self._torso_angle or 0) >= self.config.lying_torso_deg:
+                c += 0.2
+            if self._stillness_sec >= 8.0:
+                c += 0.1
+        elif anomaly == "SILENT_SLUMP":
+            c = 0.5
+            if self._slump_latched_in_bed:
+                c += 0.25  # a real head drop was seen, not just stillness
+            if self._stillness_sec >= 15.0:
+                c += 0.15
+            if breath.breathing_detected is False:
+                c += 0.1
+        elif anomaly == "AGITATION":
+            c = 0.5 + min(0.5, max(self._agitation_sec, self._high_z_sec) / 20.0)
+        elif anomaly == "BED_EXIT_ATTEMPT":
+            c = 0.55 + (0.25 if self._knee_out else 0.0) + (0.2 if self._exit_sec >= 2.0 else 0.0)
+        else:
+            c = 0.5
+        return round(_clamp(c, 0.0, 1.0), 2)
 
     def _compute_avg_visibility(self, landmarks: dict[int, LandmarkPoint]) -> float:
         if not landmarks:
@@ -571,6 +759,8 @@ class VisionAnomalyEngine:
             buf.clear()
         self._prev_midpoint = None
         self._last_valid_ts = None
+        self._respiration.reset()
+        self._exit_sec = 0.0
 
         # A patient who just fell out of the bed box very often drops out of view
         # (behind the bed, below the frame). Losing the pose right after a drop is
@@ -725,12 +915,19 @@ class VisionAnomalyEngine:
         in_bed_zone: bool,
     ) -> tuple[str, str]:
         # 1. BED_EXIT / BED_FALL
+        lying_on_floor = self._lying_on_floor(in_bed_zone, self._last_signal_ts or 0.0)
         if not in_bed_zone and (
-            vertical_drop > self.config.bed_fall_drop_threshold or self._recent_drop_ts is not None
+            vertical_drop > self._drop_threshold() or self._recent_drop_ts is not None
         ):
             if self._stillness_sec >= self.config.bed_fall_stillness_sec and self._recent_drop_ts is not None:
-                return "BED_EXIT", "BED_FALL"
-            return "BED_EXIT", "NORMAL"
+                return ("LYING_ON_FLOOR" if lying_on_floor else "BED_EXIT"), "BED_FALL"
+            return ("LYING_ON_FLOOR" if lying_on_floor else "BED_EXIT"), "NORMAL"
+        # 1b. Drop missed (too fast, occluded, dropped frames) but the torso is lying flat
+        #     outside the bed and not moving: still a fall.
+        if lying_on_floor:
+            if self._stillness_sec >= self.config.bed_fall_stillness_sec:
+                return "LYING_ON_FLOOR", "BED_FALL"
+            return "LYING_ON_FLOOR", "NORMAL"
 
         # 2. THRASHING / AGITATION
         if self._agitation_sec >= self.config.agitation_duration_sec:
@@ -742,6 +939,10 @@ class VisionAnomalyEngine:
                 else "NORMAL"
             )
             return "THRASHING", anomaly
+
+        # 2b. BED_EXIT_ATTEMPT (early warning, before any fall)
+        if self.config.exit_warning and in_bed_zone and self._exit_sec >= self.config.exit_hold_sec:
+            return "EDGE_OF_BED", "BED_EXIT_ATTEMPT"
 
         # 3. SLUMP / SILENT_SLUMP
         if in_bed_zone and self._stillness_sec >= self.config.slump_stillness_sec:

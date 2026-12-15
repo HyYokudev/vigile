@@ -124,3 +124,30 @@ test('sensor-labelled NORMAL: a brief velocity spike stays LOW, a sustained one 
   // Unlabelled V1 senders keep the old behaviour.
   assert.equal(classifyEdgeSignal({ ...QUIET, movement_velocity: 0.35 }).tier, 'MEDIUM');
 });
+
+test('BED_EXIT_ATTEMPT is a HIGH early warning; posture and breathing fields validate', () => {
+  const v = validateEdgePayload({
+    ...QUIET,
+    anomaly_type: 'BED_EXIT_ATTEMPT',
+    posture_anomaly: 'EDGE_OF_BED',
+    respiration_bpm: 14.2,
+    breathing_confidence: 0.8,
+    event_confidence: 0.75,
+    detection_mode: 'FULL_BODY', // extra vision field: ignored, not rejected
+  });
+  assert.equal(v.valid, true, v.error);
+  assert.equal(v.payload?.posture_anomaly, 'EDGE_OF_BED');
+  const r = classifyEdgeSignal(v.payload!);
+  assert.equal(r.tier, 'HIGH');
+  assert.equal(r.anomalyType, 'BED_EXIT_ATTEMPT');
+  assert.ok(r.triggeredSignals.some((s) => s.includes('bed edge')));
+  assert.ok(r.triggeredSignals.some((s) => s.includes('Breathing motion: ~14/min')));
+  assert.equal(validateEdgePayload({ ...QUIET, respiration_bpm: 200 }).valid, false);
+  assert.equal(validateEdgePayload({ ...QUIET, event_confidence: 1.5 }).valid, false);
+  assert.equal(validateEdgePayload({ ...QUIET, posture_anomaly: 'DANCING' }).payload?.posture_anomaly, undefined);
+});
+
+test('sustained pain guarding is a MEDIUM second opinion, brief guarding is not', () => {
+  assert.equal(classifyEdgeSignal({ ...QUIET, anomaly_type: 'NORMAL', posture_anomaly: 'RESTRICTED_GUARDING', duration_sec: 12 }).tier, 'MEDIUM');
+  assert.equal(classifyEdgeSignal({ ...QUIET, anomaly_type: 'NORMAL', posture_anomaly: 'RESTRICTED_GUARDING', duration_sec: 3 }).tier, 'LOW');
+});

@@ -83,6 +83,8 @@ export interface FunnelCounts {
   resolvedByStimulus: number;
   escalatedNoResponse: number;
   nurseAlerts: number;
+  /** Bed-exit attempts caught BEFORE a fall (the "prevention" number for the pitch). */
+  bedExitWarnings: number;
   acknowledged: number;
   medianAckSec: number | null;
 }
@@ -174,6 +176,8 @@ export function nurseAlertText(bedId: string, anomaly: AnomalyType | null, tier:
       return `Emergency. Bed ${bed}, possible fall out of bed. Please check now.`;
     case 'UNRESPONSIVE':
       return `Emergency. Bed ${bed}, patient is not responding. Please check now.`;
+    case 'BED_EXIT_ATTEMPT':
+      return `Bed ${bed}, patient may be getting out of bed. Please go to the bedside now.`;
     case 'AGITATION':
       return tier === 'CRITICAL'
         ? `Emergency. Bed ${bed}, severe agitation. Please check now.`
@@ -197,6 +201,7 @@ export function standardPhrases(bedIds: string[]): { key: string; text: string }
       ['UNRESPONSIVE', 'CRITICAL'],
       ['AGITATION', 'CRITICAL'],
       ['AGITATION', 'HIGH'],
+      ['BED_EXIT_ATTEMPT', 'HIGH'],
       [null, 'CRITICAL'],
       [null, 'HIGH'],
     ];
@@ -248,6 +253,7 @@ export class PipelineEngine {
     resolvedByStimulus: 0,
     escalatedNoResponse: 0,
     nurseAlerts: 0,
+    bedExitWarnings: 0,
   };
 
   constructor(options: PipelineEngineOptions) {
@@ -485,6 +491,7 @@ export class PipelineEngine {
         : undefined;
     if (result.tier === 'HIGH' || result.tier === 'CRITICAL') {
       this.funnel.nurseAlerts++;
+      if (anomaly === 'BED_EXIT_ATTEMPT') this.funnel.bedExitWarnings++;
     }
     const decision = this.record(bedId, payload, source, result, {
       outcome: 'ALERTED',
