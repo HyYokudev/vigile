@@ -1,0 +1,125 @@
+VIGILE PIPELINE CONTRACT  (owner: pipeline / server)
+====================================================
+How sensing (Irfan) and the dashboard (Rihan) plug into the pipeline.
+Start the server:  npm run dev   ->  http://localhost:3000
+The spec socket is also open on:      ws://localhost:8000/ws/telemetry
+(same socket on the main port too:    ws://localhost:3000/ws/telemetry)
+
+
+1. SENSING -> PIPELINE  (Irfan)
+-------------------------------
+Option A, WebSocket (recommended, needed for the Stimulus Check):
+    connect  ws://localhost:8000/ws/telemetry?role=sensor&bedId=BED-04
+    send one JSON object per reading, 2-5 times a second.
+
+Option B, HTTP (simplest, but you will not receive commands):
+    POST http://localhost:3000/api/edge/signal?bedId=BED-04   (JSON body)
+
+Payload. The first 4 numbers are REQUIRED. Everything else is optional (V2):
+{
+  "grimace_score": 0.0,          0.0-1.0   (send 0 for mic-less CCTV)
+  "movement_velocity": 0.88,     0.0-1.0
+  "audio_pitch_hz": 0,           Hz, 0 = no mic / silence
+  "duration_sec": 12,            seconds the current anomaly has lasted
+  "timestamp": "2026-12-15T06:30:00Z",
+  "camera_mode": "cctv_vision_only",     or "webcam_with_mic"
+  "vertical_drop": 0.42,         fraction of frame height in 1 s
+  "in_bed_zone": false,
+  "stillness_sec": 8,
+  "anomaly_type": "BED_FALL",    NORMAL | BED_FALL | SILENT_SLUMP | AGITATION | UNRESPONSIVE
+  "stimulus_result": "RESPONDED",  only during a check: RESPONDED | NO_RESPONSE
+  "bed_id": "BED-04"             optional, overrides ?bedId=
+}
+Bad payloads get back {"type":"error","error":"..."} on the socket (HTTP 400).
+
+Command you will RECEIVE on the socket (role=sensor) when a SILENT_SLUMP needs checking:
+{
+  "command": "START_STIMULUS_CHECK",
+  "bed_id": "BED-04",
+  "check_id": "uuid",
+  "window_sec": 8,
+  "language": "en",              en | ta | hi
+  "prompt_text": "Bed 04, just checking in. Can you hear me? Please move your hand."
+}
+What to do: keep sending readings. That is enough: the pipeline treats any
+movement_velocity >= 0.08 in the 8 s window as "responded". If you detect the
+response yourself, you may send "stimulus_result": "RESPONDED" (or "NO_RESPONSE")
+to finish early. You do NOT have to run the 8 s timer; the pipeline does.
+
+
+2. PIPELINE -> DASHBOARD  (Rihan)
+---------------------------------
+Listen on either:
+  - SSE:        GET /api/edge/stream           (existing; new message types added)
+  - WebSocket:  ws://localhost:3000/ws/telemetry?role=viewer
+
+Message types (field "type"):
+  "telemetry"       raw reading: { bedId, source, receivedAt, payload }      (WebSocket only)
+  "edge-signal"     raw reading, old format                                  (SSE only, unchanged)
+  "decision"        { decision }  <- THE thing to show. One per event, not per frame.
+                      decision.tier          LOW | MEDIUM | HIGH | CRITICAL
+                      decision.outcome       ALERTED | LOGGED | SUPPRESSED_BEDTIME |
+                                             STIMULUS_PENDING | RESOLVED_RESPONDED
+                      decision.anomalyType   BED_FALL | SILENT_SLUMP | AGITATION | UNRESPONSIVE | null
+                      decision.voiceText     speak this at once for HIGH/CRITICAL
+                      decision.id, bedId, at, summaryReason, triggeredSignals,
+                      discomfortIndex, signal, stimulusCheckId
+  "stimulus-check"  { check, clipUrl }   check.status PENDING | RESPONDED | NO_RESPONSE | CANCELLED
+                      check.deadlineAt -> show an 8 s countdown + amber banner
+                      clipUrl -> play it (cached ElevenLabs voice); if null, speak
+                      check.promptText with the browser's speechSynthesis
+  "gemini"          { decisionId, status VERIFYING | COMPLETED | ERROR | SKIPPED, result }
+                      result = { tier, mediumOpinion | highAlert | criticalLog }
+  "bedtime"         { settings: {mode, start, end}, active }
+  "funnel"          { funnel: rawEvents, suppressedByBedtime, stimulusChecks,
+                      resolvedByStimulus, escalatedNoResponse, nurseAlerts,
+                      acknowledged, medianAckSec }
+  "acknowledged"    { decisionId, bedId, ackSec }
+
+IMPORTANT: the pipeline already calls Gemini for every decision. Show the "gemini"
+messages; don't call /api/triage/gemini again from the dashboard, or every alert
+is paid for twice. (Until the new dashboard is ready, set PIPELINE_GEMINI=off.)
+
+REST the dashboard can call:
+  GET  /api/pipeline/state                      everything at once (on page load)
+  POST /api/pipeline/bedtime   {"mode":"on"|"off"|"auto", "start":"22:00", "end":"06:00"}
+  POST /api/pipeline/stimulus-check  {"bedId":"BED-04", "language":"ta"}   manual check
+  POST /api/pipeline/stimulus-check  {"bedId":"BED-04", "action":"cancel"}
+  POST /api/pipeline/language  {"bedId":"BED-04", "language":"ta"}         per-bed prompt language
+  POST /api/pipeline/ack       {"decisionId":"..."}                        nurse pressed Acknowledge
+  POST /api/pipeline/handover  {"bedId":"BED-04", "hours":12}              SBAR note (Gemini, or offline fallback)
+  POST /api/voice/speak        {"text":"..."}  -> audio/mpeg, or JSON {mode:"fallback"} -> use speechSynthesis
+  GET  /api/alarm/siren.wav                                                 offline alarm sound
+The dashboard can also send {"command":"START_STIMULUS_CHECK","bed_id":"BED-04"}
+on the viewer socket, exactly as the spec describes.
+
+
+3. ALERT RULES  (decided locally, never by Gemini or Adaption)
+---------------------------------------------------------------
+  BED_FALL                                   -> CRITICAL  (siren + voice instantly)
+  UNRESPONSIVE / no response in 8 s          -> CRITICAL
+  movement_velocity > 0.85 for >= 10 s       -> CRITICAL  (no mic needed)
+  AGITATION                                  -> HIGH      (Gemini PAINAD-informed alert)
+  SILENT_SLUMP, daytime                      -> Stimulus Check, then LOW or CRITICAL
+  SILENT_SLUMP, Bedtime Mode                 -> logged as sleep, no alert
+  unlabelled readings                        -> old 4-number rules (LOW/MEDIUM/HIGH)
+The same event on the same bed is alerted once, then again only after the bed
+returns to normal or 30 s pass.
+
+
+4. OFFLINE  (Sufiyan: do this before the demo, while online)
+-------------------------------------------------------------
+  POST /api/voice/prewarm      caches every prompt (EN/TA/HI) and alert line as MP3.
+                               After that the voice works with no internet.
+  GET  /api/voice/phrases      shows which phrases are cached.
+  POST /api/alarm/test         plays the siren on the laptop speakers (check volume!).
+  The server plays the siren itself on every CRITICAL, even if the browser tab is muted
+  or closed. A Tamil speaker should listen to the Tamil prompt once.
+
+
+5. SETTINGS (.env)
+------------------
+  LOCAL_SIREN=off        stop the server siren (e.g. while coding)
+  PIPELINE_GEMINI=off    pipeline makes no Gemini calls
+  TELEMETRY_PORT=8000    extra socket port ("off" to disable)
+  VIGILE_BEDS=BED-04,BED-07   beds whose phrases get prewarmed

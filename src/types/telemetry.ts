@@ -1,11 +1,35 @@
+/** V2 edge anomaly labels (Track 03 spec V2.0, section 2). */
+export type AnomalyType =
+  | 'NORMAL'
+  | 'BED_FALL'
+  | 'SILENT_SLUMP'
+  | 'AGITATION'
+  | 'UNRESPONSIVE';
+
+export type CameraMode = 'cctv_vision_only' | 'webcam_with_mic';
+
+/** Result the sensing side reports for an Active Stimulus Check window. */
+export type StimulusResult = 'PENDING' | 'RESPONDED' | 'NO_RESPONSE';
+
 /**
- * Locked JSON input contract emitted by local Python MediaPipe / audio edge scripts.
+ * Locked JSON input contract emitted by the sensing layer.
+ * The first 4 fields are required (V1). Everything after them is the V2 payload and is
+ * optional, so a V1 sender (webcam + mic, 4 numbers) and a V2 sender (mic-less CCTV with
+ * pose) both pass validation.
  */
 export interface EdgeSignalPayload {
   grimace_score: number;
   movement_velocity: number;
   audio_pitch_hz: number;
   duration_sec: number;
+  timestamp?: string;
+  camera_mode?: CameraMode;
+  vertical_drop?: number;
+  in_bed_zone?: boolean;
+  stillness_sec?: number;
+  anomaly_type?: AnomalyType;
+  stimulus_result?: StimulusResult;
+  bed_id?: string;
 }
 
 export type TriageTier = 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
@@ -26,6 +50,10 @@ export interface ClassifierResult {
   classifierSource: 'local-rules-v1' | 'adaption-api';
   requiresGemini: boolean;
   bypassCloudLatency: boolean;
+  /** V2: the event that drove this decision, when the sensing side labelled one. */
+  anomalyType?: AnomalyType;
+  /** V2: SILENT_SLUMP outside Bedtime Mode must be confirmed with an Active Stimulus Check. */
+  requiresStimulusCheck?: boolean;
 }
 
 export interface MediumGeminiOpinion {

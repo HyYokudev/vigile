@@ -36,7 +36,7 @@ test('DEMO_SCENARIOS map accurately to all 4 escalation tiers', () => {
   assert.equal(critical.bypassCloudLatency, true);
 });
 
-test('CRITICAL tier requires movement_velocity > 0.85, high pitch >= 400 Hz, and duration >= 10s', () => {
+test('CRITICAL tier requires movement_velocity > 0.85 and duration >= 10s', () => {
   // Duration too short (9s) -> should not fire CRITICAL
   const shortDuration = classifyEdgeSignal({
     grimace_score: 0.9,

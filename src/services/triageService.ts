@@ -1,7 +1,10 @@
 import { apiFetch } from './remoteClient';
 import type {
+  AnomalyType,
   AudioPitchAssessment,
+  CameraMode,
   ClassifierResult,
+  StimulusResult,
   CriticalBackgroundLog,
   DemoScenario,
   EdgeSignalPayload,
@@ -143,6 +146,11 @@ export function validateEdgePayload(input: unknown): PayloadValidationResult {
   const pitch = obj.audio_pitch_hz as number;
   const duration = obj.duration_sec as number;
 
+  const v2 = validateV2Fields(obj);
+  if (typeof v2 === 'string') {
+    return { valid: false, error: v2 };
+  }
+
   if (grimace < 0 || grimace > 1) {
     return { valid: false, error: 'grimace_score must be between 0.0 and 1.0.' };
   }
@@ -163,8 +171,83 @@ export function validateEdgePayload(input: unknown): PayloadValidationResult {
       movement_velocity: Number(movement.toFixed(3)),
       audio_pitch_hz: Math.round(pitch),
       duration_sec: Number(duration.toFixed(1)),
+      ...v2,
     },
   };
+}
+
+const VALID_ANOMALY_TYPES = new Set<AnomalyType>([
+  'NORMAL',
+  'BED_FALL',
+  'SILENT_SLUMP',
+  'AGITATION',
+  'UNRESPONSIVE',
+]);
+const VALID_CAMERA_MODES = new Set<CameraMode>(['cctv_vision_only', 'webcam_with_mic']);
+const VALID_STIMULUS_RESULTS = new Set<StimulusResult>(['PENDING', 'RESPONDED', 'NO_RESPONSE']);
+
+/**
+ * Validates the optional V2 fields. Returns only the fields that were sent (so V1 payloads
+ * stay exactly 4 fields), or an error string. Unknown extra keys are dropped.
+ */
+function validateV2Fields(obj: Record<string, unknown>): Partial<EdgeSignalPayload> | string {
+  const out: Partial<EdgeSignalPayload> = {};
+
+  if (obj.timestamp !== undefined) {
+    if (typeof obj.timestamp !== 'string' || Number.isNaN(Date.parse(obj.timestamp))) {
+      return 'timestamp must be an ISO 8601 date string.';
+    }
+    out.timestamp = obj.timestamp;
+  }
+  if (obj.camera_mode !== undefined) {
+    if (!VALID_CAMERA_MODES.has(obj.camera_mode as CameraMode)) {
+      return 'camera_mode must be "cctv_vision_only" or "webcam_with_mic".';
+    }
+    out.camera_mode = obj.camera_mode as CameraMode;
+  }
+  if (obj.vertical_drop !== undefined) {
+    const v = obj.vertical_drop;
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < -1 || v > 1) {
+      return 'vertical_drop must be a number between -1.0 and 1.0 (fraction of frame height).';
+    }
+    out.vertical_drop = Number(v.toFixed(3));
+  }
+  if (obj.in_bed_zone !== undefined) {
+    if (typeof obj.in_bed_zone !== 'boolean') {
+      return 'in_bed_zone must be true or false.';
+    }
+    out.in_bed_zone = obj.in_bed_zone;
+  }
+  if (obj.stillness_sec !== undefined) {
+    const v = obj.stillness_sec;
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 86400) {
+      return 'stillness_sec must be between 0 and 86400 seconds.';
+    }
+    out.stillness_sec = Number(v.toFixed(1));
+  }
+  if (obj.anomaly_type !== undefined) {
+    const label = typeof obj.anomaly_type === 'string' ? obj.anomaly_type.trim().toUpperCase() : '';
+    if (!VALID_ANOMALY_TYPES.has(label as AnomalyType)) {
+      return 'anomaly_type must be one of NORMAL, BED_FALL, SILENT_SLUMP, AGITATION, UNRESPONSIVE.';
+    }
+    out.anomaly_type = label as AnomalyType;
+  }
+  if (obj.stimulus_result !== undefined) {
+    const label =
+      typeof obj.stimulus_result === 'string' ? obj.stimulus_result.trim().toUpperCase() : '';
+    if (!VALID_STIMULUS_RESULTS.has(label as StimulusResult)) {
+      return 'stimulus_result must be PENDING, RESPONDED, or NO_RESPONSE.';
+    }
+    out.stimulus_result = label as StimulusResult;
+  }
+  if (obj.bed_id !== undefined) {
+    if (typeof obj.bed_id !== 'string' || obj.bed_id.trim().length === 0) {
+      return 'bed_id must be a non-empty string.';
+    }
+    out.bed_id = obj.bed_id.trim().slice(0, 60);
+  }
+
+  return out;
 }
 
 /**
@@ -258,9 +341,103 @@ export function extractTriggerEvidence(signal: EdgeSignalPayload): string[] {
 }
 
 /**
+ * V2 event rules (spec section 2 table + section 4 tiers):
+ *   BED_FALL, UNRESPONSIVE (or stimulus_result NO_RESPONSE) -> CRITICAL, local bypass
+ *   AGITATION -> HIGH (CRITICAL when it also meets the >0.85 for >=10s rule)
+ *   SILENT_SLUMP -> MEDIUM + requiresStimulusCheck (the pipeline runs the check, or
+ *                   suppresses it in Bedtime Mode; Gemini waits for the check's outcome)
+ * Returns null for NORMAL / unlabelled payloads so the raw-number rules apply.
+ */
+export function classifyAnomalyEvent(
+  signal: EdgeSignalPayload,
+  discomfortIndex = computeDiscomfortIndex(signal),
+  triggeredSignals = extractTriggerEvidence(signal)
+): ClassifierResult | null {
+  const anomaly: AnomalyType | undefined =
+    signal.stimulus_result === 'NO_RESPONSE' ? 'UNRESPONSIVE' : signal.anomaly_type;
+  if (!anomaly || anomaly === 'NORMAL') return null;
+
+  const evidence = [...describeV2Evidence(signal), ...triggeredSignals];
+  const base = {
+    discomfortIndex,
+    triggeredSignals: evidence,
+    classifierSource: 'local-rules-v1' as const,
+    anomalyType: anomaly,
+  };
+
+  switch (anomaly) {
+    case 'BED_FALL':
+      return {
+        ...base,
+        tier: 'CRITICAL',
+        discomfortIndex: Math.max(discomfortIndex, 95),
+        summaryReason:
+          'Bed fall: sudden vertical drop, patient outside the bed zone and still afterwards. Cloud latency bypassed.',
+        requiresGemini: true,
+        bypassCloudLatency: true,
+      };
+    case 'UNRESPONSIVE':
+      return {
+        ...base,
+        tier: 'CRITICAL',
+        discomfortIndex: Math.max(discomfortIndex, 98),
+        summaryReason:
+          'Unresponsive: no movement during the 8-second Active Stimulus Check. Cloud latency bypassed.',
+        requiresGemini: true,
+        bypassCloudLatency: true,
+      };
+    case 'AGITATION': {
+      const sustainedExtreme =
+        signal.movement_velocity > CLINICAL_THRESHOLDS.criticalMovementVelocity &&
+        signal.duration_sec >= CLINICAL_THRESHOLDS.criticalDurationSec;
+      return {
+        ...base,
+        tier: sustainedExtreme ? 'CRITICAL' : 'HIGH',
+        discomfortIndex: Math.max(discomfortIndex, sustainedExtreme ? 90 : 70),
+        summaryReason: sustainedExtreme
+          ? 'Severe sustained agitation (>0.85 for >=10s). Cloud latency bypassed.'
+          : 'Sustained agitation (>0.75 for >=8s). Escalating for PAINAD-informed caregiver alert.',
+        requiresGemini: true,
+        bypassCloudLatency: sustainedExtreme,
+      };
+    }
+    case 'SILENT_SLUMP':
+      return {
+        ...base,
+        tier: 'MEDIUM',
+        discomfortIndex: Math.max(discomfortIndex, 50),
+        summaryReason:
+          'Silent slump: sudden head drop then stillness inside the bed zone. Asking the patient to respond before alerting the nurse.',
+        requiresGemini: false,
+        bypassCloudLatency: false,
+        requiresStimulusCheck: true,
+      };
+    default:
+      return null;
+  }
+}
+
+function describeV2Evidence(signal: EdgeSignalPayload): string[] {
+  const out: string[] = [];
+  if (typeof signal.vertical_drop === 'number' && signal.vertical_drop > 0.1) {
+    out.push(`Posture: Vertical drop ${(signal.vertical_drop * 100).toFixed(0)}% of frame`);
+  }
+  if (signal.in_bed_zone === false) {
+    out.push('Position: Outside bed zone');
+  }
+  if (typeof signal.stillness_sec === 'number' && signal.stillness_sec >= 3) {
+    out.push(`Stillness: ${signal.stillness_sec}s without movement`);
+  }
+  if (signal.stimulus_result === 'NO_RESPONSE') {
+    out.push('Stimulus check: no response in 8s');
+  }
+  return out;
+}
+
+/**
  * Core deterministic 4-tier local classifier.
  *
- * Tier 4 (CRITICAL): Sustained movement_velocity > 0.85 + high audio_pitch_hz (>= 400 Hz)
+ * Tier 4 (CRITICAL): Sustained movement_velocity > 0.85 (audio optional, spec V2)
  *                    for >= 10s -> Bypass cloud latency immediately.
  * Tier 3 (HIGH):     Clear multi-signal discomfort (>= 2 high cues for >= 8s, or extreme
  *                    grimace >= 0.80 paired with another elevated cue for >= 10s).
@@ -271,18 +448,27 @@ export function classifyEdgeSignal(signal: EdgeSignalPayload): ClassifierResult 
   const discomfortIndex = computeDiscomfortIndex(signal);
   const triggeredSignals = extractTriggerEvidence(signal);
 
+  // V2 labelled events from the sensing layer take priority over the raw-number rules.
+  const eventResult = classifyAnomalyEvent(signal, discomfortIndex, triggeredSignals);
+  if (eventResult) {
+    return eventResult;
+  }
+
+  // Spec V2: velocity > 0.85 sustained >= 10s is CRITICAL on its own. Audio is NOT required,
+  // so mic-less CCTV feeds (audio_pitch_hz = 0) can still reach the emergency tier.
   const isCritical =
     signal.movement_velocity > CLINICAL_THRESHOLDS.criticalMovementVelocity &&
-    signal.audio_pitch_hz >= CLINICAL_THRESHOLDS.criticalAudioPitchHz &&
     signal.duration_sec >= CLINICAL_THRESHOLDS.criticalDurationSec;
 
   if (isCritical) {
+    const withAudio = signal.audio_pitch_hz >= CLINICAL_THRESHOLDS.criticalAudioPitchHz;
     return {
       tier: 'CRITICAL',
       discomfortIndex,
       triggeredSignals,
-      summaryReason:
-        'Sustained extreme agitation (>0.85) with acute vocal pitch (>=400 Hz) for >=10s. Cloud latency bypassed.',
+      summaryReason: withAudio
+        ? 'Sustained extreme agitation (>0.85) with acute vocal pitch (>=400 Hz) for >=10s. Cloud latency bypassed.'
+        : 'Sustained extreme agitation (>0.85) for >=10s. Cloud latency bypassed.',
       classifierSource: 'local-rules-v1',
       requiresGemini: true,
       bypassCloudLatency: true,
@@ -647,6 +833,11 @@ export function setClassifierAdapter(adapter: TriageClassifierAdapter): void {
 }
 
 export async function runClassifier(signal: EdgeSignalPayload): Promise<ClassifierResult> {
+  // The Adaption model was trained on the 4 V1 numbers only. Labelled V2 events
+  // (BED_FALL, SILENT_SLUMP, AGITATION, UNRESPONSIVE) are decided locally so a model
+  // that cannot see them can never downgrade an emergency.
+  const eventResult = classifyAnomalyEvent(signal);
+  if (eventResult) return eventResult;
   return activeClassifierAdapter.classify(signal);
 }
 
