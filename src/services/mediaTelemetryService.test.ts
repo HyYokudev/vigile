@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   AdaptiveBaselineTracker,
+  LiveSignalProcessor,
   computeFrameMotionAndGrimace,
   detectPitchAutocorrelation,
   updateSustainedDuration,
 } from './mediaTelemetryService';
+import { classifyEdgeSignal } from './triageService';
 
 function generateSineWave(freqHz: number, sampleRate: number, length: number, amplitude = 0.4): Float32Array {
   const buf = new Float32Array(length);
@@ -131,4 +133,264 @@ test('resting-face drift is slow and capped, so a real grimace still shows', () 
   // ...the baseline may drift at most +20%, so the grimace is still measured.
   assert.ok((th.avgFacialEdgeEnergy ?? 0) <= 24.01, `baseline ${th.avgFacialEdgeEnergy}`);
   assert.ok((th.faceDriftPct ?? 0) <= 20.01);
+});
+
+test('LiveSignalProcessor: animated speaking with speech audio and motion stays LOW and marks patient responsive', () => {
+  const proc = new LiveSignalProcessor();
+  const relaxedFace = {
+    browDownLeft: 0.05,
+    browDownRight: 0.05,
+    cheekSquintLeft: 0.05,
+    cheekSquintRight: 0.05,
+    eyeSquintLeft: 0.12,
+    eyeSquintRight: 0.12,
+    noseSneerLeft: 0.02,
+    noseSneerRight: 0.02,
+    mouthUpperUpLeft: 0.03,
+    mouthUpperUpRight: 0.03,
+    eyeBlinkLeft: 0.08,
+    eyeBlinkRight: 0.08,
+    mouthStretchLeft: 0.03,
+    mouthStretchRight: 0.03,
+    jawOpen: 0.02,
+  };
+
+  let t = 0;
+  // 4 s calm warmup/calibration
+  for (let i = 0; i < 40; i++, t += 0.1) {
+    proc.processAudio({ pitchHz: 0, rms: 0.004, isVocalizing: false }, t);
+    proc.processFace({ blendshapes: relaxedFace }, t);
+    proc.updateLife(t);
+    proc.processVision({ movementVelocity: 0.04, rawEdgeEnergy: 18, roiFlux: 1 }, t);
+  }
+
+  // 15 s of animated speaking with loud expressive voice (280-360 Hz sibilants/harmonics)
+  // and head/hand gesturing motion, plus a false-positive mid-speech AI vision frame.
+  let maxGrimace = 0;
+  let maxPitch = 0;
+  for (let i = 0; i < 150; i++, t += 0.1) {
+    const pitchIn = 260 + Math.round(100 * Math.abs(Math.sin(t * 4)));
+    proc.processAudio({ pitchHz: pitchIn, rms: 0.14, isVocalizing: true }, t);
+    proc.processFace(
+      {
+        blendshapes: {
+          ...relaxedFace,
+          browDownLeft: 0.45,
+          browDownRight: 0.45,
+          cheekSquintLeft: 0.48,
+          cheekSquintRight: 0.48,
+          eyeSquintLeft: 0.6,
+          eyeSquintRight: 0.6,
+          noseSneerLeft: 0.3,
+          noseSneerRight: 0.3,
+          mouthUpperUpLeft: 0.45,
+          mouthUpperUpRight: 0.45,
+          mouthStretchLeft: 0.45,
+          mouthStretchRight: 0.45,
+          mouthFunnel: 0.35 * Math.abs(Math.cos(t * 5)),
+          jawOpen: 0.08 + 0.55 * Math.abs(Math.sin(t * 7)),
+        },
+      },
+      t
+    );
+    proc.updateLife(t);
+    proc.processVision({ movementVelocity: 0.65, rawEdgeEnergy: 36, roiFlux: 16 }, t);
+
+    if (i === 50) {
+      const v = proc.processVisionOpinion(
+        {
+          level: 'severe',
+          summary: 'Open mouth',
+          appearsUnresponsive: false,
+          painExpression: true,
+          personVisible: true,
+        },
+        t
+      );
+      assert.equal(v.requestCheck, null, 'mid-speech vision pain opinion must not trigger urgent check');
+    }
+
+    if (i % 5 === 4) {
+      const { payload, thresholds } = proc.emit(0.5, { camera: true, mic: true });
+      maxGrimace = Math.max(maxGrimace, payload.grimace_score);
+      maxPitch = Math.max(maxPitch, payload.audio_pitch_hz);
+      assert.equal(payload.is_speaking, true);
+      const res = classifyEdgeSignal(payload, thresholds);
+      assert.equal(res.tier, 'LOW', `speaking escalated to ${res.tier} (${res.summaryReason})`);
+    }
+  }
+
+  assert.ok(maxGrimace < 0.25, `speaking max grimace ${maxGrimace}`);
+  assert.ok(maxPitch <= 165, `speaking conversational pitch leaked as ${maxPitch} Hz`);
+  assert.equal(proc.faceStatus().speaking, true);
+  assert.equal(proc.lifeStatus().lastSign, 'speaking');
+  assert.equal(proc.lifeStatus().phase, 'watching');
+});
+
+test('LiveSignalProcessor: sustained pain grimace + high-pitch moan without speaking still escalates to HIGH', () => {
+  const proc = new LiveSignalProcessor();
+  const relaxedFace = {
+    browDownLeft: 0.05,
+    browDownRight: 0.05,
+    cheekSquintLeft: 0.05,
+    cheekSquintRight: 0.05,
+    eyeSquintLeft: 0.12,
+    eyeSquintRight: 0.12,
+    noseSneerLeft: 0.02,
+    noseSneerRight: 0.02,
+    mouthUpperUpLeft: 0.03,
+    mouthUpperUpRight: 0.03,
+    eyeBlinkLeft: 0.08,
+    eyeBlinkRight: 0.08,
+    mouthStretchLeft: 0.03,
+    mouthStretchRight: 0.03,
+    jawOpen: 0.02,
+  };
+  let t = 0;
+  for (let i = 0; i < 40; i++, t += 0.1) {
+    proc.processAudio({ pitchHz: 0, rms: 0.004, isVocalizing: false }, t);
+    proc.processFace({ blendshapes: relaxedFace }, t);
+    proc.processVision({ movementVelocity: 0.04, rawEdgeEnergy: 18, roiFlux: 1 }, t);
+  }
+  let lastTier = 'LOW';
+  for (let i = 0; i < 120; i++, t += 0.1) {
+    proc.processAudio({ pitchHz: 350, rms: 0.18, isVocalizing: true }, t);
+    proc.processFace(
+      {
+        blendshapes: {
+          ...relaxedFace,
+          browDownLeft: 0.72,
+          browDownRight: 0.72,
+          cheekSquintLeft: 0.55,
+          cheekSquintRight: 0.55,
+          eyeSquintLeft: 0.68,
+          eyeSquintRight: 0.68,
+          noseSneerLeft: 0.45,
+          noseSneerRight: 0.45,
+          mouthUpperUpLeft: 0.3,
+          mouthUpperUpRight: 0.3,
+          jawOpen: 0.02,
+        },
+      },
+      t
+    );
+    proc.processVision({ movementVelocity: 0.12, rawEdgeEnergy: 30, roiFlux: 5 }, t);
+    if (i % 5 === 4) {
+      const { payload, thresholds } = proc.emit(0.5, { camera: true, mic: true });
+      lastTier = classifyEdgeSignal(payload, thresholds).tier;
+    }
+  }
+  assert.equal(proc.faceStatus().speaking, false);
+  assert.equal(lastTier, 'HIGH');
+});
+
+test('LiveSignalProcessor: motionless unconscious face with slack open mouth or mouthClose reaches UNRESPONSIVE (CRITICAL)', () => {
+  const proc = new LiveSignalProcessor({ stillTriggerSec: 15 });
+  const slackUnconscious = {
+    browDownLeft: 0.05,
+    browDownRight: 0.05,
+    cheekSquintLeft: 0.05,
+    cheekSquintRight: 0.05,
+    eyeSquintLeft: 0.12,
+    eyeSquintRight: 0.12,
+    noseSneerLeft: 0.02,
+    noseSneerRight: 0.02,
+    mouthUpperUpLeft: 0.03,
+    mouthUpperUpRight: 0.03,
+    eyeBlinkLeft: 0.85,
+    eyeBlinkRight: 0.85,
+    mouthStretchLeft: 0.03,
+    mouthStretchRight: 0.03,
+    jawOpen: 0.25,
+    mouthClose: 0.35,
+  };
+
+  let t = 0;
+  let lastTier = 'LOW';
+  for (let i = 0; i < 320; i++, t += 0.1) {
+    proc.processAudio({ pitchHz: 0, rms: 0.003, isVocalizing: false }, t);
+    proc.processFace({ blendshapes: slackUnconscious }, t);
+    proc.updateLife(t);
+    proc.processVision({ movementVelocity: 0.02, rawEdgeEnergy: 18, roiFlux: 0.5 }, t);
+    if (i % 5 === 4) {
+      const { payload, thresholds } = proc.emit(0.5, { camera: true, mic: true });
+      lastTier = classifyEdgeSignal(payload, thresholds).tier;
+    }
+  }
+  assert.equal(proc.faceStatus().speaking, false);
+  assert.equal(proc.lifeStatus().phase, 'unresponsive');
+  assert.equal(lastTier, 'CRITICAL');
+});
+
+test('LiveSignalProcessor: static open-mouth pain grimace + 400 Hz moan + bared teeth escalates to HIGH, and delayed mid-speech vision reply stays suppressed', () => {
+  const proc = new LiveSignalProcessor();
+  const relaxedFace = {
+    browDownLeft: 0.05,
+    browDownRight: 0.05,
+    cheekSquintLeft: 0.05,
+    cheekSquintRight: 0.05,
+    eyeSquintLeft: 0.12,
+    eyeSquintRight: 0.12,
+    noseSneerLeft: 0.02,
+    noseSneerRight: 0.02,
+    mouthUpperUpLeft: 0.03,
+    mouthUpperUpRight: 0.03,
+    eyeBlinkLeft: 0.08,
+    eyeBlinkRight: 0.08,
+    mouthStretchLeft: 0.03,
+    mouthStretchRight: 0.03,
+    jawOpen: 0.02,
+  };
+  let t = 0;
+  for (let i = 0; i < 40; i++, t += 0.1) {
+    proc.processAudio({ pitchHz: 0, rms: 0.004, isVocalizing: false }, t);
+    proc.processFace({ blendshapes: relaxedFace }, t);
+    proc.processVision({ movementVelocity: 0.04, rawEdgeEnergy: 18, roiFlux: 1 }, t);
+  }
+  // Delayed vision reply that was captured while speaking (even if speech ended by the time Gemini replies)
+  const delayed = proc.processVisionOpinion(
+    {
+      level: 'severe',
+      summary: 'Open mouth mid-sentence',
+      appearsUnresponsive: true,
+      painExpression: true,
+      personVisible: true,
+    },
+    t,
+    { capturedWhileSpeaking: true }
+  );
+  assert.equal(delayed.requestCheck, null);
+
+  let lastTier = 'LOW';
+  for (let i = 0; i < 120; i++, t += 0.1) {
+    proc.processAudio({ pitchHz: 400, rms: 0.2, isVocalizing: true }, t);
+    proc.processFace(
+      {
+        blendshapes: {
+          ...relaxedFace,
+          browDownLeft: 0.72,
+          browDownRight: 0.72,
+          cheekSquintLeft: 0.55,
+          cheekSquintRight: 0.55,
+          eyeSquintLeft: 0.68,
+          eyeSquintRight: 0.68,
+          noseSneerLeft: 0.45,
+          noseSneerRight: 0.45,
+          mouthUpperUpLeft: 0.3,
+          mouthUpperUpRight: 0.3,
+          mouthLowerDownLeft: 0.35,
+          mouthLowerDownRight: 0.35,
+          jawOpen: 0.25,
+        },
+      },
+      t
+    );
+    proc.processVision({ movementVelocity: 0.12, rawEdgeEnergy: 30, roiFlux: 5 }, t);
+    if (i % 5 === 4) {
+      const { payload, thresholds } = proc.emit(0.5, { camera: true, mic: true });
+      lastTier = classifyEdgeSignal(payload, thresholds).tier;
+    }
+  }
+  assert.equal(proc.faceStatus().speaking, false);
+  assert.equal(lastTier, 'HIGH');
 });

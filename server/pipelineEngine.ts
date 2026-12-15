@@ -422,7 +422,10 @@ export class PipelineEngine {
       return null;
     }
     const sinceStart = this.now() - Date.parse(state.startedAt);
-    if (sinceStart >= STIMULUS_GRACE_MS && payload.movement_velocity >= STIMULUS_RESPONSE_VELOCITY) {
+    if (
+      sinceStart >= STIMULUS_GRACE_MS &&
+      (payload.movement_velocity >= STIMULUS_RESPONSE_VELOCITY || payload.is_speaking === true)
+    ) {
       return this.finishStimulusCheck(state.bedId, 'RESPONDED', source);
     }
     return null;
@@ -476,6 +479,7 @@ export class PipelineEngine {
       ...base,
       anomaly_type: 'UNRESPONSIVE',
       stimulus_result: 'NO_RESPONSE',
+      is_speaking: false,
     };
     const result = classifyEdgeSignal(unresponsive);
     bed.lastKey = `${result.tier}:UNRESPONSIVE`;

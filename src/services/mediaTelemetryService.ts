@@ -342,6 +342,7 @@ export class LiveSignalProcessor {
   private landmarkFreshFrames = 0;
   private poseFreshFrames = 0;
   private lastBlendshapes: Blendshapes | null = null;
+  private lastAudio: { t: number; rms: number; pitchHz: number; isVocalizing: boolean } | null = null;
   faceSource: FaceSource = 'edge-heuristic';
 
   constructor(options: { adaptive?: boolean; stillTriggerSec?: number } = {}) {
@@ -385,11 +386,24 @@ export class LiveSignalProcessor {
       this.tracker.resetFacialBaseline(v.rawEdgeEnergy);
       this.calibrated = true;
     }
-    // Nothing is learned while an alert episode is running.
-    this.tracker.updateVision(v.movementVelocity, v.rawEdgeEnergy, grimace, nowSec, this.sustained > 0, v.motionBands);
+    // Nothing is learned while an alert episode is running or while actively speaking.
+    const isSpeaking = useLandmarks && faceStatus.speaking;
+    this.tracker.updateVision(
+      v.movementVelocity,
+      v.rawEdgeEnergy,
+      grimace,
+      nowSec,
+      this.sustained > 0 || isSpeaking,
+      v.motionBands
+    );
     const adapted = this.tracker.adjustMovement(v.movementVelocity);
     this.smoothedMovement = this.smoothedMovement * 0.55 + adapted * 0.45;
-    this.smoothedGrimace = this.smoothedGrimace * 0.65 + grimace * 0.35;
+    // Decay grimace quickly toward low baseline once speech is detected so pre-speech transients drop fast.
+    if (isSpeaking && grimace < this.smoothedGrimace) {
+      this.smoothedGrimace = this.smoothedGrimace * 0.35 + grimace * 0.65;
+    } else {
+      this.smoothedGrimace = this.smoothedGrimace * 0.65 + grimace * 0.35;
+    }
     return grimace;
   }
 
@@ -402,9 +416,12 @@ export class LiveSignalProcessor {
     this.clockSec = nowSec;
     this.landmarkFreshFrames = 5;
     this.lastBlendshapes = obs.blendshapes;
+    const audioFresh = this.lastAudio !== null && nowSec - this.lastAudio.t <= 0.6;
     return this.face.update(obs, nowSec, {
       bodyMoving: this.smoothedMovement >= 0.25,
       episodeActive: this.sustained > 0,
+      audioVocalizing: audioFresh ? this.lastAudio!.isVocalizing : false,
+      audioPitchHz: audioFresh ? this.lastAudio!.pitchHz : 0,
     });
   }
 
@@ -432,6 +449,7 @@ export class LiveSignalProcessor {
       poseVisible: poseFresh && ps.visible,
       poseMotion: poseFresh && ps.visible ? ps.limbMotion : null,
       bodyMotion: this.smoothedMovement,
+      speaking: this.landmarkFreshFrames > 0 && this.face.status().speaking,
     });
   }
 
@@ -439,11 +457,27 @@ export class LiveSignalProcessor {
    * AI vision opinion on a still frame. Returns a reason when the patient should be
    * checked now (vision sees a possible emergency).
    */
-  processVisionOpinion(op: VisionOpinion, nowSec: number): { requestCheck: string | null } {
+  processVisionOpinion(
+    op: VisionOpinion,
+    nowSec: number,
+    opts: { capturedWhileSpeaking?: boolean } = {}
+  ): { requestCheck: string | null } {
     this.clockSec = nowSec;
+    const isSpeaking =
+      Boolean(opts.capturedWhileSpeaking) ||
+      (this.landmarkFreshFrames > 0 && this.face.status().speaking);
+    // A still frame caught mid-sentence often looks like an open-mouth grimace or blink.
+    // While on-device landmarks confirm active speech (at capture or arrival), never treat it
+    // as unresponsive or facial pain.
+    if (isSpeaking && (op.appearsUnresponsive || op.painExpression)) {
+      return { requestCheck: null };
+    }
     this.vision.history.push({ ...op, at: nowSec });
     this.vision.history = this.vision.history.filter((h) => nowSec - h.at <= VISION_FRESH_SEC).slice(-3);
-    const urgent = op.personVisible && (op.appearsUnresponsive || op.level === 'critical' || op.level === 'severe');
+    const urgent =
+      !isSpeaking &&
+      op.personVisible &&
+      (op.appearsUnresponsive || op.level === 'critical' || op.level === 'severe');
     return { requestCheck: urgent ? `AI vision: ${op.summary}` : null };
   }
 
@@ -471,6 +505,8 @@ export class LiveSignalProcessor {
   }
 
   processAudio(m: AudioFrameMetrics, nowSec?: number): void {
+    const t = nowSec ?? this.clockSec;
+    this.lastAudio = { t, rms: m.rms, pitchHz: m.pitchHz, isVocalizing: m.isVocalizing };
     this.tracker.updateAudio(m.rms, m.isVocalizing, nowSec, this.sustained > 0);
     if (m.isVocalizing) {
       this.smoothedPitch = this.smoothedPitch * 0.45 + m.pitchHz * 0.55;
@@ -491,32 +527,44 @@ export class LiveSignalProcessor {
     payload: EdgeSignalPayload;
     thresholds: AdaptiveThresholds;
   } {
+    const faceStatus = this.face.status();
+    const isSpeaking = active.camera && this.faceSource === 'landmarks' && faceStatus.speaking;
     const grimace = active.camera ? Number(this.smoothedGrimace.toFixed(2)) : 0.11;
     const movement = active.camera ? Number(this.smoothedMovement.toFixed(2)) : 0.07;
-    const pitch = active.mic ? Math.round(this.smoothedPitch) : 108;
+    const rawPitch = active.mic ? Math.round(this.smoothedPitch) : 108;
+    // Conversational speech (confirmed by live face-landmark articulation) must not
+    // be misread as non-verbal pain moaning/screaming or broadband vocal spikes.
+    const pitch = isSpeaking && active.mic ? Math.min(rawPitch, 165) : rawPitch;
     const thresholds = this.tracker.getThresholds();
-    this.sustained = updateSustainedDuration(
-      this.sustained,
-      { grimace_score: grimace, movement_velocity: movement, audio_pitch_hz: pitch },
-      dtSec,
-      thresholds
-    );
     const dt = Math.max(0, dtSec);
-    // Own timers: rise while the condition holds, fall fast when it stops.
-    this.extremeMotionSec =
-      movement > thresholds.criticalMovementVelocity
-        ? this.extremeMotionSec + dt
-        : Math.max(0, this.extremeMotionSec - 2 * dt);
-    const highCues = [
-      grimace >= thresholds.highGrimaceScore,
-      movement >= thresholds.highMovementVelocity,
-      pitch >= CLINICAL_THRESHOLDS.highAudioPitchHz,
-    ].filter(Boolean).length;
-    this.multiCueSec = highCues >= 2 ? this.multiCueSec + dt : Math.max(0, this.multiCueSec - 2 * dt);
-    this.restlessSec =
-      movement >= thresholds.mediumMovementVelocity
-        ? Math.min(30, this.restlessSec + dt)
-        : Math.max(0, this.restlessSec - 0.5 * dt);
+    if (isSpeaking) {
+      this.sustained = Number(Math.max(0, this.sustained - dt * 1.5).toFixed(1));
+      this.extremeMotionSec = Math.max(0, this.extremeMotionSec - 2 * dt);
+      this.multiCueSec = Math.max(0, this.multiCueSec - 2 * dt);
+      this.restlessSec = Math.max(0, this.restlessSec - 0.5 * dt);
+    } else {
+      this.sustained = updateSustainedDuration(
+        this.sustained,
+        { grimace_score: grimace, movement_velocity: movement, audio_pitch_hz: pitch },
+        dtSec,
+        thresholds
+      );
+      // Own timers: rise while the condition holds, fall fast when it stops.
+      this.extremeMotionSec =
+        movement > thresholds.criticalMovementVelocity
+          ? this.extremeMotionSec + dt
+          : Math.max(0, this.extremeMotionSec - 2 * dt);
+      const highCues = [
+        grimace >= thresholds.highGrimaceScore,
+        movement >= thresholds.highMovementVelocity,
+        pitch >= CLINICAL_THRESHOLDS.highAudioPitchHz,
+      ].filter(Boolean).length;
+      this.multiCueSec = highCues >= 2 ? this.multiCueSec + dt : Math.max(0, this.multiCueSec - 2 * dt);
+      this.restlessSec =
+        movement >= thresholds.mediumMovementVelocity
+          ? Math.min(30, this.restlessSec + dt)
+          : Math.max(0, this.restlessSec - 0.5 * dt);
+    }
 
     const payload: EdgeSignalPayload = {
       grimace_score: grimace,
@@ -535,6 +583,9 @@ export class LiveSignalProcessor {
         payload.vertical_drop = 0.25;
         payload.in_bed_zone = false;
         if (pose.posture === 'LYING') payload.posture_anomaly = 'LYING_ON_FLOOR';
+      } else if (isSpeaking) {
+        payload.is_speaking = true;
+        payload.anomaly_type = 'NORMAL';
       } else if (life.phase === 'unresponsive') {
         payload.anomaly_type = 'UNRESPONSIVE';
         payload.stimulus_result = 'NO_RESPONSE';
@@ -550,7 +601,7 @@ export class LiveSignalProcessor {
         }
       }
       const vision = this.visionState();
-      if (vision.confirmed && vision.confirmed !== 'none' && vision.latest) {
+      if (!isSpeaking && vision.confirmed && vision.confirmed !== 'none' && vision.latest) {
         payload.vision_level = vision.confirmed;
         payload.vision_summary = vision.latest.summary;
       }
@@ -597,6 +648,7 @@ export class LiveSignalProcessor {
     this.landmarkFreshFrames = 0;
     this.poseFreshFrames = 0;
     this.lastBlendshapes = null;
+    this.lastAudio = null;
     this.extremeMotionSec = 0;
     this.multiCueSec = 0;
   }

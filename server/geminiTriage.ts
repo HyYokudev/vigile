@@ -158,6 +158,7 @@ export function buildTelemetryContext(input: {
     lines.push(`Detection confidence: ${Math.round(signal.event_confidence * 100)}%`);
   }
   if (signal.stimulus_result) lines.push(`Active Stimulus Check result: ${signal.stimulus_result}`);
+  if (signal.is_speaking === true) lines.push('Speech: Patient is actively speaking (conscious and responsive).');
   if (isMicless(signal)) {
     lines.push(
       'Audio: NOT AVAILABLE (mic-less camera). Do not infer vocalization; PAINAD negativeVocalization must be 0 and noted as not observable.'

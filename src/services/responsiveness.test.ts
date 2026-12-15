@@ -140,3 +140,27 @@ test('AI vision can request a check at once', () => {
   assert.equal(ev[0]?.type, 'check-started');
   assert.equal(m.status().phase, 'checking');
 });
+
+test('speaking counts as a clear sign of life and immediately answers a pending stimulus check', () => {
+  const m = new ResponsivenessMonitor();
+  const a = run(m, 0, 16, still);
+  assert.equal(a.events[0]?.type, 'check-started');
+  const events: ResponsivenessEvent[] = [];
+  let t = a.t;
+  for (let i = 0; i < 20; i++, t += 0.1) {
+    events.push(
+      ...m.update({
+        t,
+        blendshapes: OPEN,
+        poseVisible: false,
+        poseMotion: null,
+        bodyMotion: 0.05,
+        speaking: true,
+      })
+    );
+  }
+  assert.equal(events[0]?.type, 'responded');
+  assert.equal(events[0]?.type === 'responded' ? events[0].sign : null, 'speaking');
+  assert.equal(m.status().phase, 'watching');
+  assert.equal(m.status().lastSign, 'speaking');
+});

@@ -42,6 +42,9 @@ function faceLine(sensors: LiveSensorsState): string {
   }
   if (f.grimace === null) return 'FACE · LOOK AT CAMERA';
   if (!f.reliable) return 'FACE · HEAD TURNED (HOLDING)';
+  if (f.speaking) {
+    return `FACE · SPEAKING · ${f.neutralSource === 'personal' ? 'OWN NEUTRAL' : 'AVERAGE NEUTRAL'}`;
+  }
   const units = `${f.activeUnits} PAIN UNIT${f.activeUnits === 1 ? '' : 'S'}`;
   if (f.calibrating) return `FACE · ${units} · LEARNING NEUTRAL ${Math.round(f.calibrationProgress * 100)}%`;
   return `FACE · ${units} · ${f.neutralSource === 'personal' ? 'OWN NEUTRAL' : 'AVERAGE NEUTRAL'}`;
@@ -224,12 +227,19 @@ export function AdaptiveSensorGrid({
       ? sensors.adaptiveThresholds
       : CLINICAL_THRESHOLDS;
 
-  const faceTone = getScoreTone(
-    signal.grimace_score,
-    activeThresholds.mediumGrimaceScore,
-    activeThresholds.highGrimaceScore,
-    0.88
-  );
+  const isFaceSpeaking =
+    (!isRemote && sensors.cameraActive && sensors.faceStatus.speaking) || signal.is_speaking === true;
+  const faceTone = isFaceSpeaking
+    ? {
+        bar: 'bg-sky-500',
+        text: 'text-sky-600',
+        label: 'SPEAKING',
+      }
+    : getScoreTone(
+        signal.grimace_score,
+        activeThresholds.mediumGrimaceScore,
+        activeThresholds.highGrimaceScore
+      );
 
   const movementTone = getScoreTone(
     signal.movement_velocity,

@@ -73,7 +73,7 @@ export function faceSignature(points: Point3[] | null | undefined, width: number
     d(168, 1) / iod, // nose bridge -> tip
     d(10, 168) / iod, // forehead -> nose bridge
     d(234, 454) / iod, // face width at the cheeks
-    d(1, 13) / iod, // nose tip -> upper lip
+    d(168, 2) / iod, // nose bridge -> nose base (subnasale, unaffected by talking)
     d(70, 300) / iod, // brow span
   ];
 }
@@ -122,6 +122,37 @@ const BLENDSHAPE_KEYS: Record<UnitName, string[]> = {
   mouthStretch: ['mouthStretchLeft', 'mouthStretchRight'],
   jawOpen: ['jawOpen'],
 };
+
+/**
+ * Blendshapes tracked for dynamic syllable-rate modulation during speaking.
+ * Only dynamic oscillation (never static held posture) triggers active speech, so a
+ * motionless unconscious face with a slack open jaw or clenched lips is never mistaken
+ * for speaking.
+ */
+const SPEECH_DYNAMIC_KEYS = [
+  'jawOpen',
+  'mouthFunnel',
+  'mouthPucker',
+  'mouthRollLower',
+  'mouthRollUpper',
+  'mouthClose',
+  'mouthLowerDownLeft',
+  'mouthLowerDownRight',
+  'mouthLeft',
+  'mouthRight',
+  'mouthPressLeft',
+  'mouthPressRight',
+  'mouthShrugLower',
+  'mouthShrugUpper',
+] as const;
+
+const SPEECH_EMA_TAU_SEC = 0.5;
+/** Require >= 2 active articulation frames within this window so a single step-onset of a frozen grimace is not speech. */
+const SPEECH_BURST_WINDOW_SEC = 1.0;
+/** Keep speech suppression active across inter-syllable gaps and short word pauses. */
+const SPEECH_HANGOVER_SEC = 1.8;
+const SPEECH_DECAY_TAU_SEC = 0.45;
+const SMOOTH_TAU_SPEAKING_SEC = 0.16;
 
 /** Blendshape level that counts as a full-strength unit (MediaPipe rarely reaches 1.0). */
 const FULL_STRENGTH: Record<UnitName, number> = {
@@ -221,20 +252,58 @@ export function normalizedUnits(raw: PainUnits, neutral: PainUnits | null): Pain
   return out;
 }
 
+/** 0..1 smile intensity from MediaPipe mouthSmile blendshapes (not pain). */
+export function smileStrength(bs: Blendshapes): number {
+  const left = Number.isFinite(bs.mouthSmileLeft) ? bs.mouthSmileLeft : 0;
+  const right = Number.isFinite(bs.mouthSmileRight) ? bs.mouthSmileRight : 0;
+  return clamp((Math.max(0, left, right) - 0.18) / 0.32, 0, 1);
+}
+
+export interface PainScoreOptions {
+  /** 0..1 confidence that the person is actively speaking/talking. */
+  speaking?: number;
+  /** 0..1 confidence that the person is smiling. */
+  smiling?: number;
+}
+
 /** PSPI-style score (0..1) from normalised units. */
-export function painScore(u: PainUnits): { score: number; activeUnits: number; pspi: number } {
-  const talking = clamp((u.jawOpen - 0.3) / 0.4, 0, 1); // 0 = mouth closed, 1 = clearly talking
-  const lip = u.lipRaise * (1 - 0.7 * talking);
-  const stretch = u.mouthStretch * (1 - 0.7 * talking);
-  const brow = u.browLower;
-  const eye = Math.max(u.cheekRaise, u.lidTighten);
-  const nose = Math.max(u.noseWrinkle, lip);
-  // Eyes closed only counts when squeezed shut (brow or lids working): not sleep.
-  const squeezedShut = u.eyesClosed * clamp(Math.max(brow, eye) / 0.4, 0, 1);
+export function painScore(
+  u: PainUnits,
+  opts: PainScoreOptions = {}
+): { score: number; activeUnits: number; pspi: number } {
+  const jawTalking = clamp((u.jawOpen - 0.3) / 0.4, 0, 1);
+  const activeSpeaking = clamp(opts.speaking ?? 0, 0, 1);
+  const smiling = clamp(opts.smiling ?? 0, 0, 1);
+  const nonPainFacial = Math.max(activeSpeaking, smiling);
+
+  // Mouth/lip units: mildly down-weighted on static open jaw, strongly suppressed during active speech or smiling.
+  const mouthSuppress = Math.max(0.7 * jawTalking, 0.92 * nonPainFacial);
+  const lip = u.lipRaise * (1 - mouthSuppress);
+  const stretch = u.mouthStretch * (1 - mouthSuppress);
+  // MediaPipe noseSneer is coupled with active speech & smiling, but NOT suppressed by static open-mouth pain.
+  const noseWrinkle = u.noseWrinkle * (1 - 0.85 * nonPainFacial);
+  const nose = Math.max(noseWrinkle, lip);
+
+  // Expressive talking & smiling raise cheeks/squint and animate brows.
+  const cheek = u.cheekRaise * (1 - 0.85 * nonPainFacial);
+  const lid = u.lidTighten * (1 - 0.8 * Math.max(activeSpeaking, 0.85 * smiling));
+  const eye = Math.max(cheek, lid);
+  const brow = u.browLower * (1 - 0.75 * activeSpeaking) * (1 - 0.4 * smiling);
+
+  // Eyes closed only counts when squeezed shut (brow or lids working): not sleep, not blinks while talking/smiling.
+  const squeezedShut =
+    u.eyesClosed *
+    clamp(Math.max(brow, eye) / 0.4, 0, 1) *
+    (1 - Math.max(activeSpeaking, 0.85 * smiling));
+
   const pspi = brow + eye + nose + 0.6 * squeezedShut + 0.4 * stretch;
   const activeUnits = [brow, eye, nose, squeezedShut].filter((x) => x > 0.25).length;
   let score = clamp(pspi / 2.4, 0, 1);
   if (activeUnits <= 1) score = Math.min(score, SINGLE_UNIT_CAP);
+  // Active speech (confirmed by dynamic jaw/mouth articulation or voice+oscillation) is conscious communication, not facial distress.
+  if (activeSpeaking > 0) {
+    score = Math.min(score, 1 - 0.82 * activeSpeaking);
+  }
   return { score, activeUnits, pspi };
 }
 
@@ -261,6 +330,10 @@ export interface FaceStatus {
   eyeClosure: number | null;
   /** Face-shape distance from the calibrated face (null = unknown). */
   identityDistance: number | null;
+  /** True when jaw/mouth articulation or voice+mouth activity indicates active speaking. */
+  speaking: boolean;
+  /** 0..1 smoothed confidence that the person is currently speaking. */
+  speechConfidence: number;
 }
 
 export class FacePainEstimator {
@@ -284,6 +357,12 @@ export class FacePainEstimator {
   private identityDistance: number | null = null;
   private lastFaceSeenT: number | null = null;
   private eyeClosure: number | null = null;
+  private speechEma: Record<string, number> = {};
+  private prevSpeechVals: Record<string, number> = {};
+  private speechMotionTimes: number[] = [];
+  private lastSpeechTriggerT: number | null = null;
+  private speechLevel = 0;
+  private isSpeaking = false;
 
   /** Forget the neutral face and calibrate again (e.g. new patient). */
   recalibrate(): void {
@@ -298,6 +377,12 @@ export class FacePainEstimator {
     this.refSignature = null;
     this.differentSince = null;
     this.identityDistance = null;
+    this.speechEma = {};
+    this.prevSpeechVals = {};
+    this.speechMotionTimes = [];
+    this.lastSpeechTriggerT = null;
+    this.speechLevel = 0;
+    this.isSpeaking = false;
   }
 
   /** A different face: drop the personal neutral, score against the population. */
@@ -310,13 +395,137 @@ export class FacePainEstimator {
     this.refSignature = null;
     this.differentSince = null;
     this.calibStartedAt = t;
+    this.speechEma = {};
+    this.prevSpeechVals = {};
+    this.speechMotionTimes = [];
+    this.lastSpeechTriggerT = null;
+    this.speechLevel = 0;
+    this.isSpeaking = false;
+  }
+
+  /** Tracks dynamic jaw/lip syllable articulation & optional voice cues with hangover across word pauses. */
+  private updateSpeechState(
+    bs: Blendshapes,
+    units: PainUnits,
+    dt: number,
+    t: number,
+    opts: { audioVocalizing?: boolean; audioPitchHz?: number }
+  ): number {
+    const a = dt > 0 ? 1 - Math.exp(-dt / SPEECH_EMA_TAU_SEC) : 1;
+    let jawOsc = 0;
+    let jawStep = 0;
+    let shapeOsc = 0;
+    let shapeStep = 0;
+    let lipOsc = 0;
+    let lipStep = 0;
+
+    for (const key of SPEECH_DYNAMIC_KEYS) {
+      const v = Number.isFinite(bs[key]) ? Math.max(0, bs[key]) : 0;
+      const prevEma = this.speechEma[key];
+      const prevVal = this.prevSpeechVals[key];
+      this.prevSpeechVals[key] = v;
+      if (prevEma === undefined) {
+        this.speechEma[key] = v;
+        continue;
+      }
+      const osc = Math.abs(v - prevEma);
+      const step = prevVal === undefined ? 0 : Math.abs(v - prevVal);
+      if (key === 'jawOpen') {
+        jawOsc = osc;
+        jawStep = step;
+      } else {
+        if (osc > shapeOsc) shapeOsc = osc;
+        if (step > shapeStep) shapeStep = step;
+      }
+      this.speechEma[key] = prevEma + a * (v - prevEma);
+    }
+
+    for (const key of ['mouthUpperUpLeft', 'mouthUpperUpRight', 'mouthStretchLeft', 'mouthStretchRight'] as const) {
+      const v = Number.isFinite(bs[key]) ? Math.max(0, bs[key]) : 0;
+      const prevEma = this.speechEma[key];
+      const prevVal = this.prevSpeechVals[key];
+      this.prevSpeechVals[key] = v;
+      if (prevEma === undefined) {
+        this.speechEma[key] = v;
+        continue;
+      }
+      const osc = Math.abs(v - prevEma);
+      const step = prevVal === undefined ? 0 : Math.abs(v - prevVal);
+      if (osc > lipOsc) lipOsc = osc;
+      if (step > lipStep) lipStep = step;
+      this.speechEma[key] = prevEma + a * (v - prevEma);
+    }
+
+    // Only count frames with actual frame-to-frame mouth/jaw motion strictly above landmark jitter
+    // (~0.03), never the decaying EMA tail of a single step-change into a static frozen grimace.
+    const jawMovingNow = jawStep >= 0.04;
+    const shapeMovingNow = shapeStep >= 0.045;
+    const subtleMovingNow = jawStep >= 0.032 && lipStep >= 0.05;
+
+    const jawMotionSpeech = jawMovingNow ? clamp((Math.max(jawOsc, jawStep) - 0.035) / 0.055, 0, 1) : 0;
+    const shapeMotionSpeech = shapeMovingNow ? clamp((Math.max(shapeOsc, shapeStep) - 0.04) / 0.06, 0, 1) : 0;
+    const subtleSpeech = subtleMovingNow ? clamp((Math.max(lipOsc, lipStep) - 0.045) / 0.08, 0, 1) : 0;
+
+    // Strong tonic upper-face pain lock (brow + eye squeeze + nose wrinkle) without repeated syllable
+    // articulation must never be reclassified as conversational speech even when moaning/vocalizing.
+    const upperFacePainLock =
+      units.browLower >= 0.7 &&
+      Math.max(units.cheekRaise, units.lidTighten) >= 0.7 &&
+      units.noseWrinkle >= 0.6;
+
+    // Audio-assisted speech ALWAYS requires actual frame-to-frame mouth/jaw motion (never static open jaw
+    // or static lip pose), so a motionless unconscious face or an open-mouth pain moan/scream never
+    // triggers `isSpeaking`.
+    let audioSpeech = 0;
+    if (opts.audioVocalizing) {
+      const pitch = opts.audioPitchHz ?? 0;
+      const conversationalPitch = pitch > 0 && pitch < 280;
+      const hasDynamicMotion = jawMovingNow || shapeMovingNow || subtleMovingNow;
+      const hasMildMouthMotion = jawStep >= 0.032 || shapeStep >= 0.04 || (jawStep >= 0.025 && lipStep >= 0.045);
+      if (hasDynamicMotion || (conversationalPitch && !upperFacePainLock && hasMildMouthMotion)) {
+        audioSpeech = 1;
+      }
+    }
+
+    const rawInstantSpeech = Math.max(jawMotionSpeech, subtleSpeech, shapeMotionSpeech, audioSpeech);
+
+    // Track recent active articulation ticks; require >= 2 ticks within SPEECH_BURST_WINDOW_SEC
+    // so a single step-onset (relax -> static open-mouth grimace) never triggers `isSpeaking`.
+    if (rawInstantSpeech >= 0.45) {
+      this.speechMotionTimes.push(t);
+    }
+    while (this.speechMotionTimes.length > 0 && t - this.speechMotionTimes[0] > SPEECH_BURST_WINDOW_SEC) {
+      this.speechMotionTimes.shift();
+    }
+    const burstConfirmed = this.speechMotionTimes.length >= 2;
+    const instantSpeech = burstConfirmed ? rawInstantSpeech : 0;
+
+    if (instantSpeech >= 0.45) {
+      this.lastSpeechTriggerT = t;
+      this.speechLevel = Math.max(this.speechLevel, clamp(instantSpeech * 1.15, 0, 1));
+    } else if (this.lastSpeechTriggerT !== null && t - this.lastSpeechTriggerT <= SPEECH_HANGOVER_SEC) {
+      // Hold across brief inter-syllable closures and natural pauses between words.
+      this.speechLevel = Math.max(this.speechLevel, 0.9);
+    } else if (dt > 0) {
+      this.speechLevel *= Math.exp(-dt / SPEECH_DECAY_TAU_SEC);
+      if (this.speechLevel < 0.02) this.speechLevel = 0;
+    }
+
+    const effective = Math.max(this.speechLevel, instantSpeech);
+    this.isSpeaking = effective >= 0.45;
+    // Dampen a single onset frame locally in painScore without latching `isSpeaking`.
+    return Math.max(effective, 0.65 * rawInstantSpeech);
   }
 
   /**
    * One camera frame. `bodyMoving` / `episodeActive` stop calibration and neutral
    * learning (a moving or alerting patient is not a resting face). Returns events.
    */
-  update(obs: FaceObservation, t: number, opts: { bodyMoving?: boolean; episodeActive?: boolean } = {}): FaceEvent[] {
+  update(
+    obs: FaceObservation,
+    t: number,
+    opts: { bodyMoving?: boolean; episodeActive?: boolean; audioVocalizing?: boolean; audioPitchHz?: number } = {}
+  ): FaceEvent[] {
     const events: FaceEvent[] = [];
     const dt = this.lastT === null ? 0 : clamp(t - this.lastT, 0, 1);
     this.lastT = t;
@@ -332,6 +541,11 @@ export class FacePainEstimator {
       if (this.smoothed !== null && this.lastReliableT !== null && t - this.lastReliableT > HOLD_SEC) {
         this.smoothed *= Math.exp(-dt / 2);
       }
+      if (dt > 0) {
+        this.speechLevel *= Math.exp(-dt / SPEECH_DECAY_TAU_SEC);
+        if (this.speechLevel < 0.02) this.speechLevel = 0;
+        this.isSpeaking = this.speechLevel >= 0.45;
+      }
       this.painSince = null;
       return events;
     }
@@ -342,10 +556,16 @@ export class FacePainEstimator {
     this.eyeClosure = ((bs.eyeBlinkLeft ?? 0) + (bs.eyeBlinkRight ?? 0)) / 2;
     const calm = !opts.bodyMoving && !opts.episodeActive;
 
+    // Detect active speech & smiling BEFORE identity/calibration/scoring so speaking never
+    // pollutes neutral calibration, triggers false new-face resets, or spikes facial pain.
+    const preUnits = normalizedUnits(raw, this.neutral ?? POPULATION_NEUTRAL);
+    const speaking = this.updateSpeechState(bs, preUnits, dt, t, opts);
+    const smiling = smileStrength(bs);
+
     // ---- is this still the same face? (new patient, or a photo held up to the camera)
     const sig = obs.signature ?? null;
     this.identityDistance = signatureDistance(sig, this.refSignature);
-    if (this.calibration && this.identityDistance !== null) {
+    if (this.calibration && !this.isSpeaking && this.identityDistance !== null) {
       if (this.identityDistance > NEW_FACE_DISTANCE || (faceWasLost && this.identityDistance > NEW_FACE_DISTANCE * 0.7)) {
         if (this.differentSince === null) this.differentSince = t;
         if (t - this.differentSince >= NEW_FACE_SEC || faceWasLost) {
@@ -358,15 +578,16 @@ export class FacePainEstimator {
     }
 
     // Score against the patient's own neutral face once learned, else the population's.
+    // Calibration checks raw pain without speech suppression so a talking face is never learned as neutral.
     const popScore = painScore(normalizedUnits(raw, POPULATION_NEUTRAL)).score;
 
-    // ---- calibration of the patient's own neutral face (relaxed, calm frames only)
+    // ---- calibration of the patient's own neutral face (relaxed, calm, non-speaking frames only)
     if (!this.calibration) {
       if (this.calibStartedAt === null || events.includes('new-face')) {
         if (this.calibStartedAt === null) this.calibStartedAt = t;
         events.push('calibration-started');
       }
-      if (calm && popScore < RELAXED_FOR_CALIBRATION) {
+      if (calm && !this.isSpeaking && speaking < 0.25 && popScore < RELAXED_FOR_CALIBRATION) {
         this.calibSamples.push(raw);
         if (sig) this.calibSignatures.push(sig);
       }
@@ -388,12 +609,12 @@ export class FacePainEstimator {
     }
 
     const units = normalizedUnits(raw, this.neutral ?? POPULATION_NEUTRAL);
-    const { score, activeUnits } = painScore(units);
+    const { score, activeUnits } = painScore(units, { speaking, smiling });
     this.lastUnits = units;
-    this.activeUnits = activeUnits;
+    this.activeUnits = this.isSpeaking ? 0 : activeUnits;
 
-    // ---- slow neutral drift: relaxed, still, frontal frames only; capped
-    if (this.neutral && this.calibration && calm && score < 0.15 && dt > 0) {
+    // ---- slow neutral drift: relaxed, still, non-speaking frontal frames only; capped
+    if (this.neutral && this.calibration && calm && !this.isSpeaking && speaking < 0.2 && score < 0.15 && dt > 0) {
       const a = 1 - Math.exp(-dt / NEUTRAL_TAU_SEC);
       for (const name of UNIT_NAMES) {
         const target = this.neutral[name] + a * (raw[name] - this.neutral[name]);
@@ -409,10 +630,11 @@ export class FacePainEstimator {
     if (this.smoothed === null || dt === 0) {
       this.smoothed = score;
     } else {
-      const a = 1 - Math.exp(-dt / SMOOTH_TAU_SEC);
+      const tau = this.isSpeaking && score < this.smoothed ? SMOOTH_TAU_SPEAKING_SEC : SMOOTH_TAU_SEC;
+      const a = 1 - Math.exp(-dt / tau);
       this.smoothed += a * (score - this.smoothed);
     }
-    if (this.smoothed >= SUSTAINED_PAIN_LEVEL) {
+    if (!this.isSpeaking && this.smoothed >= SUSTAINED_PAIN_LEVEL) {
       if (this.painSince === null) this.painSince = t;
       if (t - this.painSince >= SUSTAINED_PAIN_SEC && t - this.lastPainEventAt >= PAIN_EVENT_COOLDOWN_SEC) {
         this.lastPainEventAt = t;
@@ -449,6 +671,8 @@ export class FacePainEstimator {
       neutralSource: this.calibration ? 'personal' : 'population',
       eyeClosure: this.eyeClosure === null ? null : Number(this.eyeClosure.toFixed(3)),
       identityDistance: this.identityDistance === null ? null : Number(this.identityDistance.toFixed(3)),
+      speaking: this.isSpeaking,
+      speechConfidence: Number(this.speechLevel.toFixed(2)),
     };
   }
 }

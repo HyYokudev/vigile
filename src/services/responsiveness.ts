@@ -25,7 +25,7 @@
 import type { Blendshapes } from './faceMetrics';
 
 export type ResponsivenessPhase = 'idle' | 'watching' | 'checking' | 'unresponsive';
-export type LifeSign = 'blink' | 'eyes-opened' | 'expression' | 'body' | 'movement';
+export type LifeSign = 'blink' | 'eyes-opened' | 'expression' | 'speaking' | 'body' | 'movement';
 export type ResponsivenessEvent =
   | { type: 'check-started'; reason: string }
   | { type: 'responded'; sign: LifeSign }
@@ -42,6 +42,8 @@ export interface LifeFrame {
   poseMotion: number | null;
   /** Whole-frame movement after room-noise compensation (0..1). */
   bodyMotion: number;
+  /** True when live face/speech tracking detects active speaking (conscious communication). */
+  speaking?: boolean;
 }
 
 export interface ResponsivenessStatus {
@@ -92,6 +94,12 @@ const ACTIVITY_KEYS = [
   'mouthPressRight',
   'mouthLeft',
   'mouthRight',
+  'mouthUpperUpLeft',
+  'mouthUpperUpRight',
+  'mouthLowerDownLeft',
+  'mouthLowerDownRight',
+  'mouthStretchLeft',
+  'mouthStretchRight',
   'cheekPuff',
 ];
 
@@ -213,7 +221,7 @@ export class ResponsivenessMonitor {
   }
 
   private detectSign(f: LifeFrame, dt: number): LifeSign | null {
-    let sign: LifeSign | null = null;
+    let sign: LifeSign | null = f.speaking ? 'speaking' : null;
     const bs = f.blendshapes;
     if (bs) {
       const closure = ((bs.eyeBlinkLeft ?? 0) + (bs.eyeBlinkRight ?? 0)) / 2;

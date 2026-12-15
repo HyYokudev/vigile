@@ -228,3 +228,201 @@ test('reports eye closure for the responsiveness check', () => {
   run(est, 0, 1, () => ({ blink: 0.9 }));
   assert.ok((est.status().eyeClosure ?? 0) > 0.8);
 });
+
+test('animated talking with expressive brows, cheeks, squint, sneer, lip stretch and blinks never spikes facial distress', () => {
+  const est = new FacePainEstimator();
+  const cal = CALIBRATE(est);
+  const j = rng(42);
+  let maxScore = 0;
+  let speakingFrames = 0;
+  const events: FaceEvent[] = [];
+  let t = cal.t;
+
+  // 20 s of very animated speech: syllables oscillating jaw 0.03..0.65 (including closed-mouth
+  // consonants & brief 0.8 s pauses between sentences), expressive brow furrow, cheek raise,
+  // eye squint, coupled noseSneer, wide lip stretch, speech lip shapes, and natural blinks.
+  for (let i = 0; i < 200; i++, t += 0.1) {
+    const inPause = t % 5 >= 4.2; // 0.8 s pause every 5 s
+    const jaw = inPause ? 0.03 : 0.04 + 0.6 * Math.abs(Math.sin(t * 7.5));
+    const blink = i % 30 < 2 ? 0.88 : 0.08;
+    const bs: Blendshapes = {
+      ...face(
+        {
+          brow: 0.45 + 0.15 * Math.sin(t * 2.1),
+          cheek: 0.45,
+          squint: 0.58,
+          sneer: 0.3,
+          lip: inPause ? 0.12 : 0.25 + 0.35 * Math.abs(Math.sin(t * 6.2)),
+          stretch: inPause ? 0.1 : 0.35 + 0.2 * Math.abs(Math.cos(t * 5.1)),
+          blink,
+          jaw,
+        },
+        j
+      ),
+      mouthFunnel: inPause ? 0.02 : 0.35 * Math.abs(Math.sin(t * 4.3)),
+      mouthPucker: inPause ? 0.02 : 0.3 * Math.abs(Math.cos(t * 3.7)),
+      mouthLowerDownLeft: inPause ? 0.02 : 0.4 * Math.abs(Math.sin(t * 7.5)),
+      mouthLowerDownRight: inPause ? 0.02 : 0.4 * Math.abs(Math.sin(t * 7.5)),
+    };
+    events.push(...est.update({ blendshapes: bs, matrix: yawMatrix(0) }, t));
+    const st = est.status();
+    if (st.grimace !== null) maxScore = Math.max(maxScore, st.grimace);
+    if (st.speaking) speakingFrames++;
+  }
+
+  assert.ok(maxScore < 0.25, `animated talking peaked at ${maxScore} (must stay low/baseline)`);
+  assert.ok(speakingFrames >= 180, `expected speaking detected across sequence, got ${speakingFrames}/200`);
+  assert.equal(events.filter((e) => e === 'sustained-pain').length, 0);
+});
+
+test('smiling or laughing while talking never spikes facial pain', () => {
+  const est = new FacePainEstimator();
+  const cal = CALIBRATE(est);
+  const j = rng(77);
+  let maxScore = 0;
+  let t = cal.t;
+
+  for (let i = 0; i < 100; i++, t += 0.1) {
+    const bs: Blendshapes = {
+      ...face(
+        {
+          brow: 0.15,
+          cheek: 0.6,
+          squint: 0.68,
+          sneer: 0.28,
+          lip: 0.38,
+          stretch: 0.42,
+          jaw: 0.12 + 0.25 * Math.abs(Math.sin(t * 5)),
+        },
+        j
+      ),
+      mouthSmileLeft: 0.65,
+      mouthSmileRight: 0.65,
+    };
+    est.update({ blendshapes: bs, matrix: yawMatrix(0) }, t);
+    maxScore = Math.max(maxScore, est.status().grimace ?? 0);
+  }
+  assert.ok(maxScore < 0.25, `smiling/laughing peaked at ${maxScore}`);
+});
+
+test('talking with speech audio suppresses pain, but static pain grimace with high-pitch moan still detects HIGH pain', () => {
+  const estTalk = new FacePainEstimator();
+  const cal1 = CALIBRATE(estTalk);
+  const j1 = rng(11);
+  let maxTalk = 0;
+  let t = cal1.t;
+  for (let i = 0; i < 80; i++, t += 0.1) {
+    // Subtle jaw movement + expressive face + normal conversational voice (190 Hz)
+    const bs = face(
+      {
+        brow: 0.4,
+        cheek: 0.4,
+        squint: 0.5,
+        sneer: 0.25,
+        lip: 0.35,
+        stretch: 0.35,
+        jaw: 0.06 + 0.14 * Math.abs(Math.sin(t * 6)),
+      },
+      j1
+    );
+    estTalk.update({ blendshapes: bs, matrix: yawMatrix(0) }, t, {
+      audioVocalizing: true,
+      audioPitchHz: 190,
+    });
+    maxTalk = Math.max(maxTalk, estTalk.status().grimace ?? 0);
+  }
+  assert.ok(maxTalk < 0.25, `conversational speech with mic peaked at ${maxTalk}`);
+  assert.equal(estTalk.status().speaking, true);
+
+  // Genuine pain grimace + high-pitch moan (360 Hz) WITHOUT speech articulation
+  const estPain = new FacePainEstimator();
+  const cal2 = CALIBRATE(estPain);
+  const j2 = rng(12);
+  const events: FaceEvent[] = [];
+  t = cal2.t;
+  for (let i = 0; i < 80; i++, t += 0.1) {
+    const bs = face({ brow: 0.7, squint: 0.65, cheek: 0.5, sneer: 0.4, lip: 0.3, jaw: 0.02 }, j2);
+    events.push(
+      ...estPain.update({ blendshapes: bs, matrix: yawMatrix(0) }, t, {
+        audioVocalizing: true,
+        audioPitchHz: 360,
+      })
+    );
+  }
+  assert.equal(estPain.status().speaking, false);
+  assert.ok((estPain.status().grimace ?? 0) >= 0.7, `real pain + moan scored ${estPain.status().grimace}`);
+  assert.equal(events.filter((e) => e === 'sustained-pain').length, 1);
+});
+
+test('talking during calibration does not corrupt neutral, and stopping speech then grimacing detects pain', () => {
+  const est = new FacePainEstimator();
+  // Talk right away during first 5 s before any calm baseline exists
+  const talk = run(est, 0, 5, (t) => ({
+    brow: 0.45,
+    cheek: 0.45,
+    squint: 0.55,
+    sneer: 0.28,
+    lip: 0.4,
+    stretch: 0.4,
+    jaw: 0.1 + 0.45 * Math.abs(Math.sin(t * 7)),
+  }));
+  assert.equal(est.status().calibrated, false, 'talking frames must not become neutral calibration');
+  assert.ok(talk.score < 0.25, `talking before calibration scored ${talk.score}`);
+
+  // Patient relaxes -> calibration completes cleanly
+  const calm = run(est, talk.t, 6, RELAXED);
+  assert.equal(est.status().calibrated, true);
+  assert.ok(calm.score < 0.15, `calm after talking scored ${calm.score}`);
+
+  // Patient then has a real sustained pain grimace -> detected cleanly
+  const pain = run(est, calm.t, 8, () => ({ brow: 0.7, squint: 0.65, cheek: 0.5, sneer: 0.4, lip: 0.3 }));
+  assert.equal(est.status().speaking, false);
+  assert.ok(pain.score >= 0.7, `pain after speaking scored ${pain.score}`);
+  assert.equal(pain.events.filter((e) => e === 'sustained-pain').length, 1);
+});
+
+test('frozen slack open mouth or closed lips is NOT speaking; static open-mouth pain moan + bared teeth still detects HIGH pain', () => {
+  // 1. Motionless face with slack open jaw (0.25) and mouthClose (0.35) -> never speaking
+  const estSlack = new FacePainEstimator();
+  const cal1 = CALIBRATE(estSlack);
+  const j1 = rng(101);
+  let t = cal1.t;
+  for (let i = 0; i < 60; i++, t += 0.1) {
+    estSlack.update(
+      {
+        blendshapes: { ...face({ jaw: 0.25 }, j1), mouthClose: 0.35 },
+        matrix: yawMatrix(0),
+      },
+      t
+    );
+  }
+  assert.equal(estSlack.status().speaking, false, 'static slack jaw / mouthClose must not be speaking');
+
+  // 2. Severe static pain grimace with open mouth (0.25), bared teeth (mouthLowerDown 0.35),
+  //    and acute 400 Hz moan/scream -> NOT speaking, scores >= 0.7, fires sustained-pain.
+  const estPain = new FacePainEstimator();
+  const cal2 = CALIBRATE(estPain);
+  const j2 = rng(102);
+  const events: FaceEvent[] = [];
+  t = cal2.t;
+  for (let i = 0; i < 80; i++, t += 0.1) {
+    events.push(
+      ...estPain.update(
+        {
+          blendshapes: {
+            ...face({ brow: 0.72, squint: 0.68, cheek: 0.55, sneer: 0.45, lip: 0.3, jaw: 0.25 }, j2),
+            mouthLowerDownLeft: 0.35,
+            mouthLowerDownRight: 0.35,
+            mouthClose: 0.3,
+          },
+          matrix: yawMatrix(0),
+        },
+        t,
+        { audioVocalizing: true, audioPitchHz: 400 }
+      )
+    );
+  }
+  assert.equal(estPain.status().speaking, false, 'static open-mouth pain moan must not be speaking');
+  assert.ok((estPain.status().grimace ?? 0) >= 0.7, `open-mouth pain moan scored ${estPain.status().grimace}`);
+  assert.equal(events.filter((e) => e === 'sustained-pain').length, 1);
+});

@@ -394,6 +394,7 @@ export function useLiveSensors({
       if (!ctx) return;
       ctx.drawImage(video, 0, 0, w, h);
       const image = c.toDataURL('image/jpeg', 0.62);
+      const capturedWhileSpeaking = proc.faceStatus().speaking;
       visionRef.current.inFlight = true;
       visionRef.current.nextAt = nowMs + VISION_INTERVAL_MS;
       void apiFetch('/api/vision/assess', {
@@ -423,7 +424,8 @@ export function useLiveSensors({
               personVisible: a.personVisible,
               provider: data.provider,
             },
-            t
+            t,
+            { capturedWhileSpeaking }
           );
           if (requestCheck) handleLifeEvents(proc.responsiveness.requestCheck(requestCheck, t));
         })
@@ -443,7 +445,29 @@ export function useLiveSensors({
       const proc = processorRef.current!;
       const nowSec = now / 1000;
 
-      // 1. Process camera frame for facial grimace & optical motion velocity
+      // 1. Process microphone buffer first so same-tick audio cues inform face speech detection
+      if (micActive && analyserRef.current && audioBufferRef.current && audioCtxRef.current) {
+        analyserRef.current.getFloatTimeDomainData(audioBufferRef.current);
+        const audioMetrics = detectPitchAutocorrelation(
+          audioBufferRef.current,
+          audioCtxRef.current.sampleRate,
+          { noiseFloorRms: proc.thresholds().audioRmsFloor }
+        );
+        proc.processAudio(audioMetrics, nowSec);
+
+        setMicRms(audioMetrics.rms);
+
+        // Downsample waveform into 48 crisp points for the oscilloscope
+        const buf = audioBufferRef.current;
+        const step = Math.floor(buf.length / 48);
+        const wave: number[] = [];
+        for (let i = 0; i < 48; i++) {
+          wave.push(Number((buf[i * step] || 0).toFixed(4)));
+        }
+        setWaveform(wave);
+      }
+
+      // 2. Process camera frame for facial grimace & optical motion velocity
       if (cameraActive && hiddenVideoRef.current && canvasRef.current) {
         const video = hiddenVideoRef.current;
         if (video.readyState >= 2) {
@@ -491,28 +515,6 @@ export function useLiveSensors({
             setMotionBands(vision.motionBands);
           }
         }
-      }
-
-      // 2. Process microphone buffer for waveform & fundamental pitch (Hz)
-      if (micActive && analyserRef.current && audioBufferRef.current && audioCtxRef.current) {
-        analyserRef.current.getFloatTimeDomainData(audioBufferRef.current);
-        const audioMetrics = detectPitchAutocorrelation(
-          audioBufferRef.current,
-          audioCtxRef.current.sampleRate,
-          { noiseFloorRms: proc.thresholds().audioRmsFloor }
-        );
-        proc.processAudio(audioMetrics, nowSec);
-
-        setMicRms(audioMetrics.rms);
-
-        // Downsample waveform into 48 crisp points for the oscilloscope
-        const buf = audioBufferRef.current;
-        const step = Math.floor(buf.length / 48);
-        const wave: number[] = [];
-        for (let i = 0; i < 48; i++) {
-          wave.push(Number((buf[i * step] || 0).toFixed(4)));
-        }
-        setWaveform(wave);
       }
 
       // 3. Emit locked EdgeSignalPayload at ~2Hz into the triage dashboard

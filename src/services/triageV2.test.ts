@@ -151,3 +151,43 @@ test('sustained pain guarding is a MEDIUM second opinion, brief guarding is not'
   assert.equal(classifyEdgeSignal({ ...QUIET, anomaly_type: 'NORMAL', posture_anomaly: 'RESTRICTED_GUARDING', duration_sec: 12 }).tier, 'MEDIUM');
   assert.equal(classifyEdgeSignal({ ...QUIET, anomaly_type: 'NORMAL', posture_anomaly: 'RESTRICTED_GUARDING', duration_sec: 3 }).tier, 'LOW');
 });
+
+test('is_speaking keeps conversational speech LOW and never UNRESPONSIVE, while BED_FALL still fires CRITICAL', () => {
+  const valid = validateEdgePayload({ ...QUIET, is_speaking: true, grimace_score: 0.2, audio_pitch_hz: 240, duration_sec: 12 });
+  assert.equal(valid.valid, true, valid.error);
+  assert.equal(valid.payload?.is_speaking, true);
+  assert.equal(validateEdgePayload({ ...QUIET, is_speaking: 'yes' }).valid, false);
+
+  const talking = classifyEdgeSignal({
+    grimace_score: 0.2,
+    movement_velocity: 0.9,
+    audio_pitch_hz: 320,
+    duration_sec: 15,
+    is_speaking: true,
+  });
+  assert.equal(talking.tier, 'LOW');
+  assert.equal(talking.bypassCloudLatency, false);
+
+  const notUnresponsive = classifyEdgeSignal({
+    ...QUIET,
+    anomaly_type: 'UNRESPONSIVE',
+    is_speaking: true,
+  });
+  assert.equal(notUnresponsive.tier, 'LOW');
+
+  const notSlump = classifyEdgeSignal({
+    ...QUIET,
+    anomaly_type: 'SILENT_SLUMP',
+    is_speaking: true,
+  });
+  assert.equal(notSlump.tier, 'LOW');
+  assert.equal(notSlump.requiresStimulusCheck, undefined);
+
+  const fallStillCritical = classifyEdgeSignal({
+    ...QUIET,
+    anomaly_type: 'BED_FALL',
+    in_bed_zone: false,
+    is_speaking: true,
+  });
+  assert.equal(fallStillCritical.tier, 'CRITICAL');
+});

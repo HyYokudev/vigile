@@ -64,6 +64,8 @@ export interface EdgeSignalPayload {
   vision_level?: VisionLevel;
   /** One-line description from the AI vision check. */
   vision_summary?: string;
+  /** True when on-device face/speech tracking detects active speaking (conscious communication). */
+  is_speaking?: boolean;
 }
 
 export type VisionLevel = 'none' | 'mild' | 'moderate' | 'severe' | 'critical';

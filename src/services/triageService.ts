@@ -297,6 +297,10 @@ function validateV2Fields(obj: Record<string, unknown>): Partial<EdgeSignalPaylo
   if (typeof obj.vision_summary === 'string' && obj.vision_summary.trim()) {
     out.vision_summary = obj.vision_summary.trim().slice(0, 200);
   }
+  if (obj.is_speaking !== undefined && obj.is_speaking !== null) {
+    if (typeof obj.is_speaking !== 'boolean') return 'is_speaking must be true or false.';
+    out.is_speaking = obj.is_speaking;
+  }
   if (obj.bed_id !== undefined) {
     if (typeof obj.bed_id !== 'string' || obj.bed_id.trim().length === 0) {
       return 'bed_id must be a non-empty string.';
@@ -443,6 +447,8 @@ export function classifyAnomalyEvent(
         bypassCloudLatency: true,
       };
     case 'UNRESPONSIVE':
+      // A person actively speaking is conscious and responsive, never UNRESPONSIVE.
+      if (signal.is_speaking === true) return null;
       return {
         ...base,
         tier: 'CRITICAL',
@@ -478,6 +484,8 @@ export function classifyAnomalyEvent(
         bypassCloudLatency: false,
       };
     case 'SILENT_SLUMP':
+      // A person actively speaking is conscious and communicating, never in a silent slump.
+      if (signal.is_speaking === true) return null;
       return {
         ...base,
         tier: 'MEDIUM',
@@ -550,6 +558,20 @@ export function classifyEdgeSignal(
   const eventResult = classifyAnomalyEvent(signal, discomfortIndex, triggeredSignals);
   if (eventResult) {
     return eventResult;
+  }
+
+  // Active conversational speech (with no fall / bed-exit / agitation event above)
+  // confirms the person is conscious and communicating, not in silent distress.
+  if (signal.is_speaking === true) {
+    return {
+      tier: 'LOW',
+      discomfortIndex: Math.min(discomfortIndex, 25),
+      triggeredSignals: [],
+      summaryReason: 'Patient is actively speaking (conscious and responsive). Logged quietly.',
+      classifierSource: 'local-rules-v1',
+      requiresGemini: false,
+      bypassCloudLatency: false,
+    };
   }
 
   // Pain guarding (vision dataset rule 2): arms held tight to the body with little

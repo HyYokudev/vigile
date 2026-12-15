@@ -206,3 +206,32 @@ test('voice prewarm list includes the face monitor prompts in every language', a
     assert.ok(keys.includes(`face-pain-${lang}`));
   }
 });
+
+test('speaking during a pending stimulus check resolves as RESPONDED with zero nurse alerts', () => {
+  const { engine, criticals, decisions } = setup();
+  engine.ingest(SLUMP, { bedId: 'BED-04' });
+  mock.timers.tick(1500);
+  engine.ingest({ ...STILL, movement_velocity: 0.02, is_speaking: true }, { bedId: 'BED-04' });
+  mock.timers.tick(10_000);
+  const last = decisions().at(-1)!;
+  assert.equal(last.outcome, 'RESOLVED_RESPONDED');
+  assert.equal(last.tier, 'LOW');
+  assert.equal(criticals.length, 0);
+  assert.equal(engine.getFunnel().nurseAlerts, 0);
+  assert.equal(engine.getFunnel().resolvedByStimulus, 1);
+});
+
+test('stimulus check timeout after early-grace is_speaking frame still escalates to CRITICAL UNRESPONSIVE', () => {
+  const { engine, criticals, decisions } = setup();
+  engine.ingest(SLUMP, { bedId: 'BED-04' });
+  // Arrives inside the 400 ms grace period (ignored as response, stored as bed.lastSignal)
+  mock.timers.tick(100);
+  engine.ingest({ ...STILL, movement_velocity: 0.01, is_speaking: true }, { bedId: 'BED-04' });
+  // Stream goes silent until the 8 s stimulus check times out
+  mock.timers.tick(8500);
+  const last = decisions().at(-1)!;
+  assert.equal(last.tier, 'CRITICAL');
+  assert.equal(last.anomalyType, 'UNRESPONSIVE');
+  assert.equal(last.signal.is_speaking, false);
+  assert.deepEqual(criticals, ['UNRESPONSIVE']);
+});
