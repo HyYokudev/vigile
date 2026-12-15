@@ -152,6 +152,9 @@ class EngineConfig:
     exit_edge_margin: float = 0.15  # fraction of bed-box width counted as "the edge"
     exit_hold_sec: float = 1.0
     breathing: bool = True
+    adaptive_thresholds: bool = True
+    adaptive_motion_alpha: float = 0.05
+    adaptive_facial_alpha: float = 0.05
 
 
 @dataclass
@@ -183,6 +186,7 @@ class TelemetryFrame:
     breathing_detected: bool | None = None
     event_confidence: float | None = None
     torso_angle_deg: float | None = None
+    adaptive_motion_floor: float = 0.0
 
     def _extras(self) -> dict[str, Any]:
         extra: dict[str, Any] = {}
@@ -365,6 +369,8 @@ class VisionAnomalyEngine:
         self._torso_angle: float | None = None
         self._respiration = RespirationEstimator()
         self._last_breath_eval_ts: float = 0.0
+        self._ambient_vel_ema: float | None = None
+        self._avg_facial_grimace: float | None = None
 
     def set_bed_box(self, bed_box: BedBox) -> None:
         self.bed_box = bed_box.normalized()
@@ -437,11 +443,21 @@ class VisionAnomalyEngine:
         detection_mode = self._select_detection_mode(smoothed, shoulder_width)
         self._last_detection_mode = detection_mode
         if detection_mode == "FACIAL":
-            grimace_value = (
-                round(_clamp(float(facial_grimace), 0.0, 1.0), 3)
-                if facial_grimace is not None
-                else 0.0
-            )
+            raw_grimace = _clamp(float(facial_grimace), 0.0, 1.0) if facial_grimace is not None else 0.0
+            if self.config.adaptive_thresholds and facial_grimace is not None:
+                if raw_grimace < 0.35 and self._agitation_sec == 0.0 and self._high_z_sec == 0.0:
+                    if self._avg_facial_grimace is None:
+                        self._avg_facial_grimace = raw_grimace
+                    else:
+                        fa = self.config.adaptive_facial_alpha
+                        self._avg_facial_grimace = (1.0 - fa) * self._avg_facial_grimace + fa * raw_grimace
+                if self._avg_facial_grimace is not None:
+                    excess_face = max(0.0, self._avg_facial_grimace - 0.12)
+                    grimace_value = round(_clamp(raw_grimace - excess_face * 0.7, 0.0, 1.0), 3)
+                else:
+                    grimace_value = round(raw_grimace, 3)
+            else:
+                grimace_value = round(raw_grimace, 3)
         else:
             grimace_value = None
 
@@ -493,11 +509,33 @@ class VisionAnomalyEngine:
             for idx in KNEE_INDICES
         )
 
-        # Stillness timer with hysteresis (< 0.03 increments, >= 0.08 resets)
+        # Stillness timer with hysteresis + adaptive surrounding-noise compensation
         step_dt = valid_dt if valid_dt > 0 else dt
-        if movement_velocity < self.config.stillness_enter_vel:
+        if self.config.adaptive_thresholds and valid_dt > 1e-4:
+            if self._ambient_vel_ema is None and movement_velocity < 0.25:
+                self._ambient_vel_ema = movement_velocity
+            elif (
+                movement_velocity < 0.25
+                and self._agitation_sec == 0.0
+                and self._high_z_sec == 0.0
+            ):
+                ma = self.config.adaptive_motion_alpha
+                prev_amb = movement_velocity if self._ambient_vel_ema is None else self._ambient_vel_ema
+                self._ambient_vel_ema = (1.0 - ma) * prev_amb + ma * movement_velocity
+
+        ambient_floor = min(0.18, self._ambient_vel_ema) if (self.config.adaptive_thresholds and self._ambient_vel_ema is not None) else 0.0
+        excess_noise = max(0.0, ambient_floor - 0.02)
+        stillness_enter = min(0.14, self.config.stillness_enter_vel + excess_noise * 1.15)
+        stillness_reset = max(self.config.stillness_reset_vel, stillness_enter + 0.04)
+        agitation_vel_thresh = _clamp(
+            self.config.agitation_velocity_threshold + excess_noise * 0.6,
+            self.config.agitation_velocity_threshold,
+            0.88,
+        )
+
+        if movement_velocity < stillness_enter:
             self._stillness_sec += step_dt
-        elif movement_velocity >= self.config.stillness_reset_vel:
+        elif movement_velocity >= stillness_reset:
             self._stillness_sec = 0.0
 
         # Track drop latch for BED_FALL
@@ -529,7 +567,7 @@ class VisionAnomalyEngine:
             self._recent_drop_ts = None
 
         # Track thrashing / agitation durations
-        if movement_velocity > self.config.agitation_velocity_threshold:
+        if movement_velocity > agitation_vel_thresh:
             self._agitation_sec += step_dt
         elif movement_velocity < 0.55:
             self._agitation_sec = 0.0
@@ -572,7 +610,7 @@ class VisionAnomalyEngine:
                 or vertical_drop > self.config.slump_vertical_drop_threshold
             ):
                 self._slump_latched_in_bed = True
-            elif movement_velocity >= self.config.stillness_reset_vel and (
+            elif movement_velocity >= stillness_reset and (
                 self._baseline_head_neck_gap is None
                 or head_neck_gap >= self._baseline_head_neck_gap * 0.8
             ):
@@ -648,6 +686,7 @@ class VisionAnomalyEngine:
             breathing_detected=breath.breathing_detected,
             event_confidence=self._event_confidence(anomaly_type, posture_anomaly, breath),
             torso_angle_deg=None if self._torso_angle is None else round(self._torso_angle, 1),
+            adaptive_motion_floor=round(ambient_floor, 4),
         )
 
     # ------------------------------------------------------------------ v2 helpers
@@ -930,12 +969,22 @@ class VisionAnomalyEngine:
             return "LYING_ON_FLOOR", "NORMAL"
 
         # 2. THRASHING / AGITATION
+        ambient_floor = (
+            min(0.18, self._ambient_vel_ema)
+            if (self.config.adaptive_thresholds and self._ambient_vel_ema is not None)
+            else 0.0
+        )
+        agitation_vel_thresh = _clamp(
+            self.config.agitation_velocity_threshold + max(0.0, ambient_floor - 0.02) * 0.6,
+            self.config.agitation_velocity_threshold,
+            0.88,
+        )
         if self._agitation_sec >= self.config.agitation_duration_sec:
             return "THRASHING", "AGITATION"
         if self._high_z_sec > self.config.thrashing_duration_sec:
             anomaly = (
                 "AGITATION"
-                if movement_velocity > self.config.agitation_velocity_threshold
+                if movement_velocity > agitation_vel_thresh
                 else "NORMAL"
             )
             return "THRASHING", anomaly

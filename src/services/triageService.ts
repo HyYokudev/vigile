@@ -1,4 +1,5 @@
 import { apiFetch } from './remoteClient';
+import type { AdaptiveThresholds } from './mediaTelemetryService';
 import type {
   AnomalyType,
   AudioPitchAssessment,
@@ -344,20 +345,29 @@ export function computeDiscomfortIndex(signal: EdgeSignalPayload): number {
 /**
  * Builds human-readable trigger evidence strings from the locked edge signal payload.
  */
-export function extractTriggerEvidence(signal: EdgeSignalPayload): string[] {
+export function extractTriggerEvidence(
+  signal: EdgeSignalPayload,
+  thresholds?: Partial<AdaptiveThresholds>
+): string[] {
+  const medGrimace = thresholds?.mediumGrimaceScore ?? CLINICAL_THRESHOLDS.mediumGrimaceScore;
+  const highGrimace = thresholds?.highGrimaceScore ?? CLINICAL_THRESHOLDS.highGrimaceScore;
+  const medMove = thresholds?.mediumMovementVelocity ?? CLINICAL_THRESHOLDS.mediumMovementVelocity;
+  const highMove = thresholds?.highMovementVelocity ?? CLINICAL_THRESHOLDS.highMovementVelocity;
+  const critMove = thresholds?.criticalMovementVelocity ?? CLINICAL_THRESHOLDS.criticalMovementVelocity;
+
   const evidence: string[] = [];
 
-  if (signal.grimace_score >= CLINICAL_THRESHOLDS.highGrimaceScore) {
+  if (signal.grimace_score >= highGrimace) {
     evidence.push(`Face: Strong grimace (${signal.grimace_score.toFixed(2)})`);
-  } else if (signal.grimace_score >= CLINICAL_THRESHOLDS.mediumGrimaceScore) {
+  } else if (signal.grimace_score >= medGrimace) {
     evidence.push(`Face: Moderate grimace (${signal.grimace_score.toFixed(2)})`);
   }
 
-  if (signal.movement_velocity > CLINICAL_THRESHOLDS.criticalMovementVelocity) {
+  if (signal.movement_velocity > critMove) {
     evidence.push(`Movement: Severe agitation (${signal.movement_velocity.toFixed(2)})`);
-  } else if (signal.movement_velocity >= CLINICAL_THRESHOLDS.highMovementVelocity) {
+  } else if (signal.movement_velocity >= highMove) {
     evidence.push(`Movement: Elevated restlessness (${signal.movement_velocity.toFixed(2)})`);
-  } else if (signal.movement_velocity >= CLINICAL_THRESHOLDS.mediumMovementVelocity) {
+  } else if (signal.movement_velocity >= medMove) {
     evidence.push(`Movement: Moderate activity (${signal.movement_velocity.toFixed(2)})`);
   }
 
@@ -502,9 +512,18 @@ function describeV2Evidence(signal: EdgeSignalPayload): string[] {
  * Tier 2 (MEDIUM):   Ambiguous single/moderate cues -> Escalate to Gemini second opinion.
  * Tier 1 (LOW):      Normal baseline -> Ignore alert, log quietly to save compute & privacy.
  */
-export function classifyEdgeSignal(signal: EdgeSignalPayload): ClassifierResult {
+export function classifyEdgeSignal(
+  signal: EdgeSignalPayload,
+  thresholds?: Partial<AdaptiveThresholds>
+): ClassifierResult {
+  const medGrimace = thresholds?.mediumGrimaceScore ?? CLINICAL_THRESHOLDS.mediumGrimaceScore;
+  const highGrimace = thresholds?.highGrimaceScore ?? CLINICAL_THRESHOLDS.highGrimaceScore;
+  const medMove = thresholds?.mediumMovementVelocity ?? CLINICAL_THRESHOLDS.mediumMovementVelocity;
+  const highMove = thresholds?.highMovementVelocity ?? CLINICAL_THRESHOLDS.highMovementVelocity;
+  const critMove = thresholds?.criticalMovementVelocity ?? CLINICAL_THRESHOLDS.criticalMovementVelocity;
+
   const discomfortIndex = computeDiscomfortIndex(signal);
-  const triggeredSignals = extractTriggerEvidence(signal);
+  const triggeredSignals = extractTriggerEvidence(signal, thresholds);
 
   // V2 labelled events from the sensing layer take priority over the raw-number rules.
   const eventResult = classifyAnomalyEvent(signal, discomfortIndex, triggeredSignals);
@@ -537,7 +556,7 @@ export function classifyEdgeSignal(signal: EdgeSignalPayload): ClassifierResult 
   if (
     signal.anomaly_type === 'NORMAL' &&
     signal.duration_sec < CLINICAL_THRESHOLDS.mediumDurationSec &&
-    signal.grimace_score < CLINICAL_THRESHOLDS.mediumGrimaceScore &&
+    signal.grimace_score < medGrimace &&
     signal.audio_pitch_hz < CLINICAL_THRESHOLDS.mediumAudioPitchHz
   ) {
     return {
@@ -551,10 +570,10 @@ export function classifyEdgeSignal(signal: EdgeSignalPayload): ClassifierResult 
     };
   }
 
-  // Spec V2: velocity > 0.85 sustained >= 10s is CRITICAL on its own. Audio is NOT required,
+  // Spec V2: velocity > critical threshold sustained >= 10s is CRITICAL on its own. Audio is NOT required,
   // so mic-less CCTV feeds (audio_pitch_hz = 0) can still reach the emergency tier.
   const isCritical =
-    signal.movement_velocity > CLINICAL_THRESHOLDS.criticalMovementVelocity &&
+    signal.movement_velocity > critMove &&
     signal.duration_sec >= CLINICAL_THRESHOLDS.criticalDurationSec;
 
   if (isCritical) {
@@ -564,8 +583,8 @@ export function classifyEdgeSignal(signal: EdgeSignalPayload): ClassifierResult 
       discomfortIndex,
       triggeredSignals,
       summaryReason: withAudio
-        ? 'Sustained extreme agitation (>0.85) with acute vocal pitch (>=400 Hz) for >=10s. Cloud latency bypassed.'
-        : 'Sustained extreme agitation (>0.85) for >=10s. Cloud latency bypassed.',
+        ? `Sustained extreme agitation (>${critMove.toFixed(2)}) with acute vocal pitch (>=400 Hz) for >=10s. Cloud latency bypassed.`
+        : `Sustained extreme agitation (>${critMove.toFixed(2)}) for >=10s. Cloud latency bypassed.`,
       classifierSource: 'local-rules-v1',
       requiresGemini: true,
       bypassCloudLatency: true,
@@ -573,15 +592,15 @@ export function classifyEdgeSignal(signal: EdgeSignalPayload): ClassifierResult 
   }
 
   const highCueCount = [
-    signal.grimace_score >= CLINICAL_THRESHOLDS.highGrimaceScore,
-    signal.movement_velocity >= CLINICAL_THRESHOLDS.highMovementVelocity,
+    signal.grimace_score >= highGrimace,
+    signal.movement_velocity >= highMove,
     signal.audio_pitch_hz >= CLINICAL_THRESHOLDS.highAudioPitchHz,
   ].filter(Boolean).length;
 
   const isHigh =
     (highCueCount >= 2 && signal.duration_sec >= CLINICAL_THRESHOLDS.highDurationSec) ||
     (signal.grimace_score >= 0.8 &&
-      (signal.movement_velocity >= CLINICAL_THRESHOLDS.mediumMovementVelocity ||
+      (signal.movement_velocity >= medMove ||
         signal.audio_pitch_hz >= CLINICAL_THRESHOLDS.mediumAudioPitchHz) &&
       signal.duration_sec >= CLINICAL_THRESHOLDS.criticalDurationSec);
 
@@ -599,8 +618,8 @@ export function classifyEdgeSignal(signal: EdgeSignalPayload): ClassifierResult 
   }
 
   const isMedium =
-    signal.grimace_score >= CLINICAL_THRESHOLDS.mediumGrimaceScore ||
-    signal.movement_velocity >= CLINICAL_THRESHOLDS.mediumMovementVelocity ||
+    signal.grimace_score >= medGrimace ||
+    signal.movement_velocity >= medMove ||
     signal.audio_pitch_hz >= CLINICAL_THRESHOLDS.mediumAudioPitchHz ||
     discomfortIndex >= ALERT_THRESHOLD_SCORE;
 
@@ -638,6 +657,7 @@ export interface ClassifyWithAdaptionOptions {
   apiKey?: string;
   modelId?: string;
   endpointUrl?: string;
+  thresholds?: Partial<AdaptiveThresholds>;
 }
 
 let browserAdaptionSkipUntil = 0;
@@ -801,6 +821,7 @@ export async function classifyWithAdaption(
   options: ClassifyWithAdaptionOptions = {}
 ): Promise<ClassifierResult> {
   const timeoutMs = options.timeoutMs ?? 3000;
+  const fallback = () => classifyEdgeSignal(signal, options.thresholds);
   const hasDirectOverrides = Boolean(
     options.apiKey !== undefined ||
       options.modelId !== undefined ||
@@ -810,7 +831,7 @@ export async function classifyWithAdaption(
 
   if (useBrowserProxy) {
     if (Date.now() < browserAdaptionSkipUntil) {
-      return classifyEdgeSignal(signal);
+      return fallback();
     }
 
     const controller = new AbortController();
@@ -836,17 +857,17 @@ export async function classifyWithAdaption(
         markAdaptionUnconfigured(
           isUnconfigured ? ADAPTION_UNCONFIGURED_CACHE_MS : ADAPTION_TRANSIENT_BACKOFF_MS
         );
-        return classifyEdgeSignal(signal);
+        return fallback();
       }
 
       const tier = extractAdaptionTier(data);
       if (!tier) {
-        return classifyEdgeSignal(signal);
+        return fallback();
       }
       return buildClassifierResultFromTier(tier, signal, 'adaption-api');
     } catch {
       markAdaptionUnconfigured(ADAPTION_TRANSIENT_BACKOFF_MS);
-      return classifyEdgeSignal(signal);
+      return fallback();
     } finally {
       window.clearTimeout(timer);
     }
@@ -861,7 +882,7 @@ export async function classifyWithAdaption(
   ).trim();
 
   if (!apiKey || !modelId) {
-    return classifyEdgeSignal(signal);
+    return fallback();
   }
 
   const controller = new AbortController();
@@ -885,17 +906,17 @@ export async function classifyWithAdaption(
     });
 
     if (!response.ok) {
-      return classifyEdgeSignal(signal);
+      return fallback();
     }
 
     const data: unknown = await response.json().catch(() => null);
     const tier = extractAdaptionTier(data);
     if (!tier) {
-      return classifyEdgeSignal(signal);
+      return fallback();
     }
     return buildClassifierResultFromTier(tier, signal, 'adaption-api');
   } catch {
-    return classifyEdgeSignal(signal);
+    return fallback();
   } finally {
     clearTimeout(timer);
   }
@@ -906,20 +927,29 @@ export async function classifyWithAdaption(
  */
 export interface TriageClassifierAdapter {
   name: 'local-rules-v1' | 'adaption-api';
-  classify: (signal: EdgeSignalPayload) => Promise<ClassifierResult>;
+  classify: (
+    signal: EdgeSignalPayload,
+    thresholds?: Partial<AdaptiveThresholds>
+  ) => Promise<ClassifierResult>;
 }
 
 export const localRuleClassifierAdapter: TriageClassifierAdapter = {
   name: 'local-rules-v1',
-  async classify(signal: EdgeSignalPayload): Promise<ClassifierResult> {
-    return classifyEdgeSignal(signal);
+  async classify(
+    signal: EdgeSignalPayload,
+    thresholds?: Partial<AdaptiveThresholds>
+  ): Promise<ClassifierResult> {
+    return classifyEdgeSignal(signal, thresholds);
   },
 };
 
 export const adaptionClassifierAdapter: TriageClassifierAdapter = {
   name: 'adaption-api',
-  async classify(signal: EdgeSignalPayload): Promise<ClassifierResult> {
-    return classifyWithAdaption(signal);
+  async classify(
+    signal: EdgeSignalPayload,
+    thresholds?: Partial<AdaptiveThresholds>
+  ): Promise<ClassifierResult> {
+    return classifyWithAdaption(signal, { thresholds });
   },
 };
 
@@ -929,13 +959,16 @@ export function setClassifierAdapter(adapter: TriageClassifierAdapter): void {
   activeClassifierAdapter = adapter;
 }
 
-export async function runClassifier(signal: EdgeSignalPayload): Promise<ClassifierResult> {
+export async function runClassifier(
+  signal: EdgeSignalPayload,
+  thresholds?: Partial<AdaptiveThresholds>
+): Promise<ClassifierResult> {
   // The Adaption model was trained on the 4 V1 numbers only. Labelled V2 events
   // (BED_FALL, SILENT_SLUMP, AGITATION, UNRESPONSIVE) are decided locally so a model
   // that cannot see them can never downgrade an emergency.
   const eventResult = classifyAnomalyEvent(signal);
   if (eventResult) return eventResult;
-  return activeClassifierAdapter.classify(signal);
+  return activeClassifierAdapter.classify(signal, thresholds);
 }
 
 export interface GeminiTriageApiResponse {

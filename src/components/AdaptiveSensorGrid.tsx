@@ -185,18 +185,23 @@ export function AdaptiveSensorGrid({
     ctx.stroke();
   }, [displayedWaveform, isRemote, sensors.micActive, hasRemoteAudio, signal.audio_pitch_hz]);
 
+  const activeThresholds =
+    !isRemote && (sensors.cameraActive || sensors.micActive)
+      ? sensors.adaptiveThresholds
+      : CLINICAL_THRESHOLDS;
+
   const faceTone = getScoreTone(
     signal.grimace_score,
-    CLINICAL_THRESHOLDS.mediumGrimaceScore,
-    CLINICAL_THRESHOLDS.highGrimaceScore,
+    activeThresholds.mediumGrimaceScore,
+    activeThresholds.highGrimaceScore,
     0.88
   );
 
   const movementTone = getScoreTone(
     signal.movement_velocity,
-    CLINICAL_THRESHOLDS.mediumMovementVelocity,
-    CLINICAL_THRESHOLDS.highMovementVelocity,
-    CLINICAL_THRESHOLDS.criticalMovementVelocity
+    activeThresholds.mediumMovementVelocity,
+    activeThresholds.highMovementVelocity,
+    activeThresholds.criticalMovementVelocity
   );
 
   const pitchInfo = classifyAudioPitch(signal.audio_pitch_hz);
@@ -265,6 +270,15 @@ export function AdaptiveSensorGrid({
             >
               {classifierSource === 'adaption-api' ? 'Classifier: Adaption AI' : 'Classifier: Local Rules v1'}
             </span>
+            {!isRemote && (sensors.cameraActive || sensors.micActive) && (
+              <span
+                data-testid="adaptive-thresholds-badge"
+                title="Thresholds automatically adapt to ambient movement noise, room noise floor, and average resting facial expression"
+                className="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-700"
+              >
+                {`ADAPTIVE · F≥${sensors.adaptiveThresholds.mediumGrimaceScore.toFixed(2)} · M≥${sensors.adaptiveThresholds.mediumMovementVelocity.toFixed(2)} · RMS≥${(sensors.adaptiveThresholds.audioRmsFloor * 100).toFixed(1)}%`}
+              </span>
+            )}
           </p>
         </div>
 
@@ -532,12 +546,12 @@ export function AdaptiveSensorGrid({
             >
               <div
                 className="pointer-events-none absolute top-0 bottom-0 z-10 w-px bg-amber-500/60"
-                style={{ left: '35%' }}
+                style={{ left: `${Math.round(activeThresholds.mediumGrimaceScore * 100)}%` }}
                 aria-hidden="true"
               />
               <div
                 className="pointer-events-none absolute top-0 bottom-0 z-10 w-px bg-orange-500/70"
-                style={{ left: '70%' }}
+                style={{ left: `${Math.round(activeThresholds.highGrimaceScore * 100)}%` }}
                 aria-hidden="true"
               />
               <div
@@ -548,8 +562,8 @@ export function AdaptiveSensorGrid({
 
             <div className="mt-1.5 flex justify-between font-mono text-[10px] text-slate-400">
               <span>0.00</span>
-              <span>0.35 Watch</span>
-              <span>0.70 High</span>
+              <span>{activeThresholds.mediumGrimaceScore.toFixed(2)} Watch</span>
+              <span>{activeThresholds.highGrimaceScore.toFixed(2)} High</span>
               <span>1.00</span>
             </div>
           </div>
@@ -587,11 +601,11 @@ export function AdaptiveSensorGrid({
                         )
                       );
                   const barTone =
-                    signal.movement_velocity > CLINICAL_THRESHOLDS.criticalMovementVelocity
+                    signal.movement_velocity > activeThresholds.criticalMovementVelocity
                       ? 'from-red-500 to-orange-400'
-                      : signal.movement_velocity >= CLINICAL_THRESHOLDS.highMovementVelocity
+                      : signal.movement_velocity >= activeThresholds.highMovementVelocity
                         ? 'from-orange-500 to-amber-400'
-                        : signal.movement_velocity >= CLINICAL_THRESHOLDS.mediumMovementVelocity
+                        : signal.movement_velocity >= activeThresholds.mediumMovementVelocity
                           ? 'from-amber-500 to-indigo-400'
                           : 'from-indigo-400 via-sky-400 to-violet-400';
 
@@ -679,12 +693,12 @@ export function AdaptiveSensorGrid({
             >
               <div
                 className="pointer-events-none absolute top-0 bottom-0 z-10 w-px bg-orange-500/60"
-                style={{ left: '55%' }}
+                style={{ left: `${Math.round(activeThresholds.highMovementVelocity * 100)}%` }}
                 aria-hidden="true"
               />
               <div
                 className="pointer-events-none absolute top-0 bottom-0 z-10 w-px bg-red-500/80"
-                style={{ left: '85%' }}
+                style={{ left: `${Math.round(activeThresholds.criticalMovementVelocity * 100)}%` }}
                 aria-hidden="true"
               />
               <div
@@ -695,8 +709,8 @@ export function AdaptiveSensorGrid({
 
             <div className="mt-1.5 flex justify-between font-mono text-[10px] text-slate-400">
               <span>0.00</span>
-              <span>0.55 High</span>
-              <span>0.85 Critical</span>
+              <span>{activeThresholds.highMovementVelocity.toFixed(2)} High</span>
+              <span>{activeThresholds.criticalMovementVelocity.toFixed(2)} Critical</span>
               <span>1.00</span>
             </div>
           </div>

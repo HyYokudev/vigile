@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  AdaptiveBaselineTracker,
   computeFrameMotionAndGrimace,
   detectPitchAutocorrelation,
   updateSustainedDuration,
@@ -74,4 +75,54 @@ test('updateSustainedDuration accumulates on anomalies and decays during calm ba
     1.0
   );
   assert.equal(d2, 1.0);
+});
+
+test('AdaptiveBaselineTracker adapts thresholds to ambient motion, audio noise, and resting face', () => {
+  const tracker = new AdaptiveBaselineTracker();
+  const base = tracker.getThresholds();
+  assert.equal(base.mediumMovementVelocity, 0.3);
+  assert.equal(base.mediumGrimaceScore, 0.35);
+
+  // Feed calm frames with elevated surrounding motion jitter (~0.14) and elevated resting grimace (~0.24)
+  for (let i = 0; i < 40; i++) {
+    tracker.updateVision(0.14, 18, 0.24);
+    tracker.updateAudio(0.06, false);
+  }
+
+  const adapted = tracker.getThresholds();
+  assert.ok(
+    adapted.ambientMotionFloor > 0.1,
+    `Expected ambientMotionFloor > 0.10, got ${adapted.ambientMotionFloor}`
+  );
+  assert.ok(
+    adapted.mediumMovementVelocity > base.mediumMovementVelocity,
+    `Expected adapted mediumMovementVelocity > 0.30, got ${adapted.mediumMovementVelocity}`
+  );
+  assert.ok(
+    adapted.mediumGrimaceScore > base.mediumGrimaceScore,
+    `Expected adapted mediumGrimaceScore > 0.35, got ${adapted.mediumGrimaceScore}`
+  );
+  assert.ok(
+    adapted.audioRmsFloor > base.audioRmsFloor,
+    `Expected adapted audioRmsFloor > ${base.audioRmsFloor}, got ${adapted.audioRmsFloor}`
+  );
+  assert.ok(
+    tracker.adjustMovement(0.14) < 0.1,
+    `Expected adjustMovement(0.14) to attenuate ambient jitter, got ${tracker.adjustMovement(0.14)}`
+  );
+
+  // Acute pain spike must NOT corrupt calm baseline
+  const beforeSpike = adapted.mediumMovementVelocity;
+  for (let i = 0; i < 15; i++) {
+    tracker.updateVision(0.92, 42, 0.85);
+    tracker.updateAudio(0.25, true);
+  }
+  const afterSpike = tracker.getThresholds();
+  assert.equal(afterSpike.mediumMovementVelocity, beforeSpike);
+
+  // Dynamic noiseFloorRms suppresses background hum below floor
+  const hum = generateSineWave(220, 48000, 2048, 0.04); // RMS ~0.028
+  const gatedOut = detectPitchAutocorrelation(hum, 48000, { noiseFloorRms: 0.04 });
+  assert.equal(gatedOut.isVocalizing, false);
+  assert.equal(gatedOut.pitchHz, 0);
 });

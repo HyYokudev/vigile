@@ -25,6 +25,7 @@ import {
   syncAdaptionHealthStatus,
   validateEdgePayload,
 } from './services/triageService';
+import type { AdaptiveThresholds } from './services/mediaTelemetryService';
 import { criticalAlarm, playVoiceAlert, stopVoiceAlert } from './services/voiceService';
 import type {
   EdgeSignalPayload,
@@ -165,6 +166,8 @@ export default function App() {
     });
   }, []);
 
+  const sensorsAdaptiveThresholdsRef = useRef<AdaptiveThresholds | undefined>(undefined);
+
   const handleReplayVoice = useCallback((text: string) => {
     void playVoiceAlert(text, true);
   }, []);
@@ -185,7 +188,10 @@ export default function App() {
       // Pause ambient idle ticker briefly so injected or live frames stay clean
       holdUntilRef.current = nowMs + (isContinuousStream ? 4000 : 20000);
 
-      const classification = await runClassifier(payload);
+      const classification = await runClassifier(
+        payload,
+        source === 'live-sensors' ? sensorsAdaptiveThresholdsRef.current : undefined
+      );
 
       setCurrentSignal(payload);
       setCurrentTier(classification.tier);
@@ -377,6 +383,9 @@ export default function App() {
       [ingestEdgeSignal]
     ),
   });
+  sensorsAdaptiveThresholdsRef.current = sensors.cameraActive
+    ? sensors.adaptiveThresholds
+    : undefined;
 
   // Remote mobile & CCTV feeds hook
   const remoteFeeds = useRemoteFeeds({

@@ -18,6 +18,165 @@ export interface AudioFrameMetrics {
   isVocalizing: boolean;
 }
 
+export interface AdaptiveThresholds {
+  mediumGrimaceScore: number;
+  highGrimaceScore: number;
+  mediumMovementVelocity: number;
+  highMovementVelocity: number;
+  criticalMovementVelocity: number;
+  audioRmsFloor: number;
+  ambientMotionFloor: number;
+  avgFacialEdgeEnergy: number | null;
+  samples: number;
+}
+
+function clampVal(v: number, lo: number, hi: number): number {
+  return Math.min(hi, Math.max(lo, v));
+}
+
+/**
+ * Tracks slow calm-frame baselines for surrounding movement noise, ambient audio
+ * noise, and average resting facial expression so clinical alert thresholds adapt
+ * to the room without drifting during genuine distress events.
+ */
+export class AdaptiveBaselineTracker {
+  private ambientMotionMean = 0;
+  private ambientMotionVar = 0;
+  private motionSamples = 0;
+
+  private ambientAudioRms = 0.008;
+  private audioSamples = 0;
+
+  private avgFacialEdgeEnergy: number | null = null;
+  private avgGrimaceEma = 0.12;
+  private avgGrimaceVar = 0;
+  private faceSamples = 0;
+
+  updateVision(rawMotionVelocity: number, rawEdgeEnergy: number, grimaceScore: number): void {
+    // Only adapt movement noise floor on calm/ambient frames (< 0.35)
+    if (Number.isFinite(rawMotionVelocity) && rawMotionVelocity >= 0 && rawMotionVelocity < 0.35) {
+      if (this.motionSamples === 0) {
+        this.ambientMotionMean = rawMotionVelocity;
+        this.ambientMotionVar = 0;
+      } else {
+        const alpha = 0.05;
+        const delta = rawMotionVelocity - this.ambientMotionMean;
+        this.ambientMotionMean += alpha * delta;
+        this.ambientMotionVar = (1 - alpha) * this.ambientMotionVar + alpha * delta * delta;
+      }
+      this.motionSamples += 1;
+    }
+
+    // Only adapt resting facial expression on calm frames
+    if (
+      Number.isFinite(rawEdgeEnergy) &&
+      rawEdgeEnergy > 3 &&
+      grimaceScore < 0.32 &&
+      rawMotionVelocity < 0.25
+    ) {
+      if (this.avgFacialEdgeEnergy === null) {
+        this.avgFacialEdgeEnergy = rawEdgeEnergy;
+        this.avgGrimaceEma = grimaceScore;
+        this.avgGrimaceVar = 0;
+      } else {
+        const faceAlpha = 0.03;
+        this.avgFacialEdgeEnergy =
+          this.avgFacialEdgeEnergy * (1 - faceAlpha) + rawEdgeEnergy * faceAlpha;
+        const gAlpha = 0.04;
+        const gDelta = grimaceScore - this.avgGrimaceEma;
+        this.avgGrimaceEma += gAlpha * gDelta;
+        this.avgGrimaceVar = (1 - gAlpha) * this.avgGrimaceVar + gAlpha * gDelta * gDelta;
+      }
+      this.faceSamples += 1;
+    }
+  }
+
+  updateAudio(rms: number, isVocalizing: boolean): void {
+    if (!Number.isFinite(rms) || rms < 0) return;
+    // Adapt ambient room audio noise floor during non-vocal or quiet intervals
+    if (!isVocalizing || rms < this.ambientAudioRms * 1.5) {
+      if (this.audioSamples === 0) {
+        this.ambientAudioRms = rms;
+      } else {
+        const alpha = 0.08;
+        this.ambientAudioRms = this.ambientAudioRms * (1 - alpha) + rms * alpha;
+      }
+      this.audioSamples += 1;
+    }
+  }
+
+  adjustMovement(rawMotionVelocity: number): number {
+    const floor = this.getAmbientMotionFloor();
+    return Number(clampVal(rawMotionVelocity - floor * 0.65, 0, 1).toFixed(3));
+  }
+
+  resetFacialBaseline(rawEdgeEnergy: number): void {
+    if (Number.isFinite(rawEdgeEnergy) && rawEdgeEnergy > 2) {
+      this.avgFacialEdgeEnergy = rawEdgeEnergy;
+      this.avgGrimaceEma = 0.1;
+      this.avgGrimaceVar = 0;
+      this.faceSamples = Math.max(1, this.faceSamples);
+    }
+  }
+
+  reset(): void {
+    this.ambientMotionMean = 0;
+    this.ambientMotionVar = 0;
+    this.motionSamples = 0;
+    this.ambientAudioRms = 0.008;
+    this.audioSamples = 0;
+    this.avgFacialEdgeEnergy = null;
+    this.avgGrimaceEma = 0.12;
+    this.avgGrimaceVar = 0;
+    this.faceSamples = 0;
+  }
+
+  private getAmbientMotionFloor(): number {
+    if (this.motionSamples < 3) return 0;
+    const std = Math.sqrt(Math.max(0, this.ambientMotionVar));
+    return Number(clampVal(this.ambientMotionMean + 1.2 * std, 0, 0.25).toFixed(3));
+  }
+
+  getThresholds(): AdaptiveThresholds {
+    const ambientMotionFloor = this.getAmbientMotionFloor();
+    const motionShift = clampVal(ambientMotionFloor * 0.85, 0, 0.25);
+
+    const grimaceStd = Math.sqrt(Math.max(0, this.avgGrimaceVar));
+    const faceLift =
+      this.faceSamples >= 3
+        ? clampVal(Math.max(0, this.avgGrimaceEma - 0.12) * 0.7 + grimaceStd * 0.9, 0, 0.23)
+        : 0;
+
+    const audioRmsFloor =
+      this.audioSamples >= 2
+        ? Number(clampVal(Math.max(0.015, this.ambientAudioRms * 2.2), 0.015, 0.12).toFixed(4))
+        : 0.015;
+
+    return {
+      mediumGrimaceScore: Number(
+        clampVal(CLINICAL_THRESHOLDS.mediumGrimaceScore + faceLift, 0.35, 0.58).toFixed(3)
+      ),
+      highGrimaceScore: Number(
+        clampVal(CLINICAL_THRESHOLDS.highGrimaceScore + faceLift * 0.65, 0.7, 0.85).toFixed(3)
+      ),
+      mediumMovementVelocity: Number(
+        clampVal(CLINICAL_THRESHOLDS.mediumMovementVelocity + motionShift, 0.3, 0.55).toFixed(3)
+      ),
+      highMovementVelocity: Number(
+        clampVal(CLINICAL_THRESHOLDS.highMovementVelocity + motionShift * 0.8, 0.55, 0.75).toFixed(3)
+      ),
+      criticalMovementVelocity: Number(
+        clampVal(CLINICAL_THRESHOLDS.criticalMovementVelocity + motionShift * 0.28, 0.85, 0.92).toFixed(3)
+      ),
+      audioRmsFloor,
+      ambientMotionFloor,
+      avgFacialEdgeEnergy:
+        this.avgFacialEdgeEnergy !== null ? Number(this.avgFacialEdgeEnergy.toFixed(2)) : null,
+      samples: this.motionSamples + this.audioSamples + this.faceSamples,
+    };
+  }
+}
+
 export interface VisionFrameMetrics {
   movementVelocity: number;
   grimaceScore: number;
@@ -31,7 +190,8 @@ export interface VisionFrameMetrics {
  */
 export function detectPitchAutocorrelation(
   buffer: Float32Array,
-  sampleRate: number
+  sampleRate: number,
+  options?: { noiseFloorRms?: number }
 ): AudioFrameMetrics {
   const size = buffer.length;
   if (size < 64 || sampleRate <= 0) {
@@ -44,9 +204,10 @@ export function detectPitchAutocorrelation(
     sumSquares += sample * sample;
   }
   const rms = Math.sqrt(sumSquares / size);
+  const rmsFloor = Math.max(0.015, options?.noiseFloorRms ?? 0.015);
 
   // Noise floor gate prevents ambient room hiss from generating false pitch anomalies
-  if (rms < 0.015) {
+  if (rms < rmsFloor) {
     return { pitchHz: 0, rms: Number(rms.toFixed(4)), isVocalizing: false };
   }
 
@@ -78,7 +239,11 @@ export function detectPitchAutocorrelation(
 
   // Require periodic harmonic structure to distinguish vocalization from broadband clatter
   if (globalMaxCorr < 0.35) {
-    const broadbandEstimate = rms > 0.08 ? Math.round(180 + Math.min(1, rms) * 160) : 0;
+    const broadbandThreshold = options?.noiseFloorRms
+      ? Math.max(0.08, rmsFloor * 3.0)
+      : 0.08;
+    const broadbandEstimate =
+      rms > broadbandThreshold ? Math.round(180 + Math.min(1, rms) * 160) : 0;
     return {
       pitchHz: broadbandEstimate,
       rms: Number(rms.toFixed(4)),
@@ -258,11 +423,15 @@ export function computeFrameMotionAndGrimace(
 export function updateSustainedDuration(
   prevDurationSec: number,
   signal: { grimace_score: number; movement_velocity: number; audio_pitch_hz: number },
-  dtSec: number
+  dtSec: number,
+  thresholds?: Pick<AdaptiveThresholds, 'mediumGrimaceScore' | 'mediumMovementVelocity'>
 ): number {
+  const medGrimace = thresholds?.mediumGrimaceScore ?? CLINICAL_THRESHOLDS.mediumGrimaceScore;
+  const medMove = thresholds?.mediumMovementVelocity ?? CLINICAL_THRESHOLDS.mediumMovementVelocity;
+
   const isAnomalous =
-    signal.grimace_score >= CLINICAL_THRESHOLDS.mediumGrimaceScore ||
-    signal.movement_velocity >= CLINICAL_THRESHOLDS.mediumMovementVelocity ||
+    signal.grimace_score >= medGrimace ||
+    signal.movement_velocity >= medMove ||
     signal.audio_pitch_hz >= CLINICAL_THRESHOLDS.mediumAudioPitchHz;
 
   if (isAnomalous) {
