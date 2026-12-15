@@ -1,0 +1,718 @@
+"""Vision-only patient anomaly detection engine for Vigile Edge sensing.
+
+Implements:
+1. Upper-body landmark filtering (nose, shoulders, elbows, wrists, hips) with
+   visibility >= 0.65 gating and SIGNAL_LOST fallback.
+2. Distance-based mode switching (FACIAL / FULL_BODY / CUSTOM_LANDMARK) with
+   grimace_score forced to null whenever detection_mode != "FACIAL".
+3. Moving-average landmark smoothing, shoulder midpoint M velocity, and
+   30-second sliding-window rolling z-score.
+4. Posture & event classification: BED_EXIT / BED_FALL, THRASHING / AGITATION,
+   SLUMP / SILENT_SLUMP, RESTRICTED_GUARDING, and NORMAL (never emits UNRESPONSIVE).
+5. Dual payload serialization: full PIPELINE_CONTRACT.txt V2 payload and strict
+   vision-only payload.
+"""
+
+from __future__ import annotations
+
+import math
+from collections import deque
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
+
+# MediaPipe Pose Landmarker indices
+NOSE = 0
+LEFT_SHOULDER = 11
+RIGHT_SHOULDER = 12
+LEFT_ELBOW = 13
+RIGHT_ELBOW = 14
+LEFT_WRIST = 15
+RIGHT_WRIST = 16
+LEFT_HIP = 23
+RIGHT_HIP = 24
+
+UPPER_BODY_INDICES: tuple[int, ...] = (
+    NOSE,
+    LEFT_SHOULDER,
+    RIGHT_SHOULDER,
+    LEFT_ELBOW,
+    RIGHT_ELBOW,
+    LEFT_WRIST,
+    RIGHT_WRIST,
+    LEFT_HIP,
+    RIGHT_HIP,
+)
+
+CORE_INDICES: tuple[int, ...] = (NOSE, LEFT_SHOULDER, RIGHT_SHOULDER)
+
+UPPER_BODY_CONNECTIONS: tuple[tuple[int, int], ...] = (
+    (NOSE, LEFT_SHOULDER),
+    (NOSE, RIGHT_SHOULDER),
+    (LEFT_SHOULDER, RIGHT_SHOULDER),
+    (LEFT_SHOULDER, LEFT_ELBOW),
+    (LEFT_ELBOW, LEFT_WRIST),
+    (RIGHT_SHOULDER, RIGHT_ELBOW),
+    (RIGHT_ELBOW, RIGHT_WRIST),
+    (LEFT_SHOULDER, LEFT_HIP),
+    (RIGHT_SHOULDER, RIGHT_HIP),
+    (LEFT_HIP, RIGHT_HIP),
+)
+
+
+@dataclass(frozen=True)
+class LandmarkPoint:
+    """Normalized 2D pose landmark with visibility confidence."""
+
+    x: float
+    y: float
+    visibility: float = 1.0
+
+
+@dataclass
+class BedBox:
+    """Normalized [0..1] bounding box representing the patient bed zone."""
+
+    x1: float = 0.15
+    y1: float = 0.20
+    x2: float = 0.85
+    y2: float = 0.88
+
+    def normalized(self) -> "BedBox":
+        lo_x = max(0.0, min(1.0, min(self.x1, self.x2)))
+        hi_x = max(0.0, min(1.0, max(self.x1, self.x2)))
+        lo_y = max(0.0, min(1.0, min(self.y1, self.y2)))
+        hi_y = max(0.0, min(1.0, max(self.y1, self.y2)))
+        return BedBox(lo_x, lo_y, hi_x, hi_y)
+
+    def contains(self, x: float, y: float) -> bool:
+        box = self.normalized()
+        return box.x1 <= x <= box.x2 and box.y1 <= y <= box.y2
+
+
+@dataclass
+class EngineConfig:
+    """Configuration thresholds for VisionAnomalyEngine."""
+
+    min_visibility: float = 0.65
+    smoothing_window: int = 5
+    zscore_window_sec: float = 30.0
+    vertical_drop_window_sec: float = 1.0
+    bed_fall_latch_sec: float = 15.0
+    bed_walk_clear_sec: float = 2.0
+    velocity_scale: float = 1.2
+    facial_shoulder_threshold: float = 0.28
+    stillness_enter_vel: float = 0.03
+    stillness_reset_vel: float = 0.08
+    bed_fall_drop_threshold: float = 0.25
+    bed_fall_stillness_sec: float = 5.0
+    slump_stillness_sec: float = 10.0
+    slump_drop_threshold: float = 0.06
+    slump_vertical_drop_threshold: float = 0.12
+    agitation_velocity_threshold: float = 0.75
+    agitation_duration_sec: float = 8.0
+    thrashing_z_threshold: float = 3.0
+    thrashing_duration_sec: float = 8.0
+    guarding_elbow_deg: float = 75.0
+    guarding_both_elbow_deg: float = 85.0
+    guarding_torso_ratio: float = 0.65
+    guarding_max_velocity: float = 0.15
+    stillness_in_bed_triggers_slump: bool = True
+    camera_mode: str = "cctv_vision_only"
+    custom_landmark_mode: bool = False
+
+
+@dataclass
+class TelemetryFrame:
+    """Computed vision and pipeline telemetry output for a single frame."""
+
+    timestamp: str
+    status: str  # "OK" | "SIGNAL_LOST"
+    detection_mode: str  # "FACIAL" | "FULL_BODY" | "CUSTOM_LANDMARK"
+    camera_mode: str  # "cctv_vision_only" | "webcam_with_mic"
+    movement_velocity: float
+    velocity_z_score: float
+    posture_anomaly: str  # NORMAL | BED_EXIT | THRASHING | RESTRICTED_GUARDING | SLUMP
+    anomaly_type: str  # NORMAL | BED_FALL | SILENT_SLUMP | AGITATION
+    grimace_score: float | None
+    vertical_drop: float
+    in_bed_zone: bool
+    stillness_sec: float
+    duration_sec: float
+    audio_pitch_hz: int = 0
+    avg_visibility: float = 0.0
+    shoulder_midpoint: tuple[float, float] | None = None
+    shoulder_width: float = 0.0
+    rolling_mean: float = 0.0
+    rolling_std: float = 0.0
+    bed_id: str | None = None
+
+    def to_vision_payload(self) -> dict[str, Any]:
+        """Strict vision-only JSON payload where grimace_score is null unless FACIAL."""
+        payload: dict[str, Any] = {
+            "timestamp": self.timestamp,
+            "detection_mode": self.detection_mode,
+            "movement_velocity": self.movement_velocity,
+            "velocity_z_score": self.velocity_z_score,
+            "posture_anomaly": self.posture_anomaly,
+            "grimace_score": self.grimace_score if self.detection_mode == "FACIAL" else None,
+            "status": self.status,
+            "vertical_drop": self.vertical_drop,
+            "in_bed_zone": self.in_bed_zone,
+            "stillness_sec": self.stillness_sec,
+            "duration_sec": self.duration_sec,
+            "anomaly_type": self.anomaly_type,
+        }
+        if self.bed_id:
+            payload["bed_id"] = self.bed_id
+        return payload
+
+    def to_pipeline_payload(self) -> dict[str, Any]:
+        """PIPELINE_CONTRACT.txt V2 payload (first 4 fields strictly numeric) + vision metadata."""
+        wire_grimace = (
+            float(self.grimace_score)
+            if self.detection_mode == "FACIAL" and self.grimace_score is not None
+            else 0.0
+        )
+        vision_grimace = self.grimace_score if self.detection_mode == "FACIAL" else None
+
+        payload: dict[str, Any] = {
+            "grimace_score": round(max(0.0, min(1.0, wire_grimace)), 3),
+            "movement_velocity": self.movement_velocity,
+            "audio_pitch_hz": int(self.audio_pitch_hz),
+            "duration_sec": self.duration_sec,
+            "timestamp": self.timestamp,
+            "camera_mode": self.camera_mode,
+            "vertical_drop": self.vertical_drop,
+            "in_bed_zone": self.in_bed_zone,
+            "stillness_sec": self.stillness_sec,
+            "anomaly_type": self.anomaly_type,
+            "detection_mode": self.detection_mode,
+            "velocity_z_score": self.velocity_z_score,
+            "posture_anomaly": self.posture_anomaly,
+            "vision_grimace_score": vision_grimace,
+            "status": self.status,
+        }
+        if self.bed_id:
+            payload["bed_id"] = self.bed_id
+        return payload
+
+
+def _clamp(value: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, value))
+
+
+def _iso_utc(ts_sec: float) -> str:
+    return datetime.fromtimestamp(ts_sec, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _angle_degrees(a: LandmarkPoint, b: LandmarkPoint, c: LandmarkPoint) -> float:
+    """Interior angle at vertex b formed by segments b->a and b->c in degrees."""
+    v1x, v1y = a.x - b.x, a.y - b.y
+    v2x, v2y = c.x - b.x, c.y - b.y
+    n1 = math.hypot(v1x, v1y)
+    n2 = math.hypot(v2x, v2y)
+    if n1 < 1e-6 or n2 < 1e-6:
+        return 180.0
+    cos_val = _clamp((v1x * v2x + v1y * v2y) / (n1 * n2), -1.0, 1.0)
+    return math.degrees(math.acos(cos_val))
+
+
+def extract_landmark_map(raw_landmarks: Any) -> dict[int, LandmarkPoint]:
+    """Convert a MediaPipe pose landmark list or dict into a tracked index map."""
+    if raw_landmarks is None:
+        return {}
+
+    if isinstance(raw_landmarks, dict):
+        result: dict[int, LandmarkPoint] = {}
+        for idx in UPPER_BODY_INDICES:
+            pt = raw_landmarks.get(idx)
+            if pt is None:
+                continue
+            if isinstance(pt, LandmarkPoint):
+                result[idx] = pt
+            elif isinstance(pt, dict):
+                result[idx] = LandmarkPoint(
+                    x=float(pt["x"]),
+                    y=float(pt["y"]),
+                    visibility=float(pt.get("visibility", 1.0)),
+                )
+            else:
+                result[idx] = LandmarkPoint(
+                    x=float(getattr(pt, "x")),
+                    y=float(getattr(pt, "y")),
+                    visibility=float(getattr(pt, "visibility", 1.0) or 0.0),
+                )
+        return result
+
+    try:
+        length = len(raw_landmarks)
+    except TypeError:
+        return {}
+
+    result = {}
+    for idx in UPPER_BODY_INDICES:
+        if idx >= length:
+            continue
+        pt = raw_landmarks[idx]
+        if isinstance(pt, LandmarkPoint):
+            result[idx] = pt
+        elif isinstance(pt, dict):
+            result[idx] = LandmarkPoint(
+                x=float(pt["x"]),
+                y=float(pt["y"]),
+                visibility=float(pt.get("visibility", 1.0)),
+            )
+        else:
+            vis = getattr(pt, "visibility", 1.0)
+            result[idx] = LandmarkPoint(
+                x=float(getattr(pt, "x")),
+                y=float(getattr(pt, "y")),
+                visibility=float(1.0 if vis is None else vis),
+            )
+    return result
+
+
+class VisionAnomalyEngine:
+    """Stateful vision-only anomaly engine operating on upper-body pose landmarks."""
+
+    def __init__(self, bed_box: BedBox | None = None, config: EngineConfig | None = None) -> None:
+        self.bed_box = (bed_box or BedBox()).normalized()
+        self.config = config or EngineConfig()
+
+        self._smooth_buffers: dict[int, deque[tuple[float, float]]] = {
+            idx: deque(maxlen=max(1, self.config.smoothing_window)) for idx in UPPER_BODY_INDICES
+        }
+        self._velocity_window: deque[tuple[float, float]] = deque()
+        self._midpoint_y_window: deque[tuple[float, float]] = deque()
+        self._gap_window: deque[tuple[float, float]] = deque()
+
+        self._last_valid_ts: float | None = None
+        self._last_signal_ts: float | None = None
+        self._prev_midpoint: tuple[float, float] | None = None
+        self._last_in_bed_zone: bool = False
+        self._last_detection_mode: str = "FULL_BODY"
+
+        self._stillness_sec: float = 0.0
+        self._recent_drop_ts: float | None = None
+        self._walking_outside_sec: float = 0.0
+
+        self._agitation_sec: float = 0.0
+        self._high_z_sec: float = 0.0
+
+        self._baseline_head_neck_gap: float | None = None
+        self._slump_latched_in_bed: bool = False
+
+        self._active_event_key: str | None = None
+        self._event_start_ts: float | None = None
+
+    def set_bed_box(self, bed_box: BedBox) -> None:
+        self.bed_box = bed_box.normalized()
+
+    def process(
+        self,
+        raw_landmarks: Any,
+        timestamp_sec: float,
+        *,
+        facial_grimace: float | None = None,
+        audio_pitch_hz: int = 0,
+        bed_id: str | None = None,
+    ) -> TelemetryFrame:
+        """Process one frame of landmarks and return a TelemetryFrame."""
+        landmarks = extract_landmark_map(raw_landmarks)
+        dt = (
+            max(0.0, min(2.0, timestamp_sec - self._last_signal_ts))
+            if self._last_signal_ts is not None
+            else 0.0
+        )
+        self._last_signal_ts = timestamp_sec
+
+        avg_vis = self._compute_avg_visibility(landmarks)
+        core_present = all(idx in landmarks for idx in CORE_INDICES)
+        core_min_vis = (
+            min(landmarks[idx].visibility for idx in CORE_INDICES) if core_present else 0.0
+        )
+
+        # Rule 1: Signal Filtering -> drop frame on avg visibility < 0.65 (or missing core points)
+        if not core_present or avg_vis < self.config.min_visibility or core_min_vis < 0.35:
+            return self._handle_signal_lost(
+                timestamp_sec=timestamp_sec,
+                dt=dt,
+                avg_vis=avg_vis,
+                audio_pitch_hz=audio_pitch_hz,
+                bed_id=bed_id,
+            )
+
+        # Smooth tracked upper-body coordinates via moving average
+        smoothed: dict[int, LandmarkPoint] = {}
+        for idx, pt in landmarks.items():
+            buf = self._smooth_buffers[idx]
+            buf.append((pt.x, pt.y))
+            n = len(buf)
+            sx = sum(p[0] for p in buf) / n
+            sy = sum(p[1] for p in buf) / n
+            smoothed[idx] = LandmarkPoint(x=sx, y=sy, visibility=pt.visibility)
+
+        nose = smoothed[NOSE]
+        ls = smoothed[LEFT_SHOULDER]
+        rs = smoothed[RIGHT_SHOULDER]
+
+        # Shoulder midpoint M and shoulder width
+        mx = (ls.x + rs.x) * 0.5
+        my = (ls.y + rs.y) * 0.5
+        shoulder_width = math.hypot(ls.x - rs.x, ls.y - rs.y)
+
+        # Rule 2: Distance-based mode switching & grimace_score gating
+        detection_mode = self._select_detection_mode(smoothed, shoulder_width)
+        self._last_detection_mode = detection_mode
+        if detection_mode == "FACIAL":
+            grimace_value = (
+                round(_clamp(float(facial_grimace), 0.0, 1.0), 3)
+                if facial_grimace is not None
+                else 0.0
+            )
+        else:
+            grimace_value = None
+
+        # Movement velocity v_t on shoulder midpoint M
+        valid_dt = (
+            timestamp_sec - self._last_valid_ts
+            if self._last_valid_ts is not None
+            else 0.0
+        )
+        if self._prev_midpoint is not None and valid_dt > 1e-4:
+            disp = math.hypot(mx - self._prev_midpoint[0], my - self._prev_midpoint[1])
+            raw_vel = (disp / valid_dt) * self.config.velocity_scale
+            movement_velocity = round(_clamp(raw_vel, 0.0, 1.0), 3)
+        else:
+            movement_velocity = 0.0
+
+        self._prev_midpoint = (mx, my)
+        self._last_valid_ts = timestamp_sec
+
+        # Rule 3: 30s sliding-window rolling mean, std, and safe z-score
+        self._velocity_window.append((timestamp_sec, movement_velocity))
+        cutoff_30s = timestamp_sec - self.config.zscore_window_sec
+        while self._velocity_window and self._velocity_window[0][0] < cutoff_30s:
+            self._velocity_window.popleft()
+
+        rolling_mean, rolling_std, velocity_z_score = self._compute_z_score(movement_velocity)
+
+        # Vertical drop of M over last 1.0 s (+y is downward in frame coords)
+        self._midpoint_y_window.append((timestamp_sec, my))
+        cutoff_drop = timestamp_sec - self.config.vertical_drop_window_sec
+        while self._midpoint_y_window and self._midpoint_y_window[0][0] < cutoff_drop:
+            self._midpoint_y_window.popleft()
+
+        min_recent_y = min(item[1] for item in self._midpoint_y_window)
+        vertical_drop = round(_clamp(my - min_recent_y, -1.0, 1.0), 3)
+
+        # Bed zone check
+        in_bed_zone = self.bed_box.contains(mx, my)
+        self._last_in_bed_zone = in_bed_zone
+
+        # Stillness timer with hysteresis (< 0.03 increments, >= 0.08 resets)
+        step_dt = valid_dt if valid_dt > 0 else dt
+        if movement_velocity < self.config.stillness_enter_vel:
+            self._stillness_sec += step_dt
+        elif movement_velocity >= self.config.stillness_reset_vel:
+            self._stillness_sec = 0.0
+
+        # Track drop latch for BED_FALL
+        if vertical_drop > self.config.bed_fall_drop_threshold:
+            self._recent_drop_ts = timestamp_sec
+            self._walking_outside_sec = 0.0
+
+        if in_bed_zone:
+            self._walking_outside_sec = 0.0
+            if self._recent_drop_ts is not None and movement_velocity >= 0.08:
+                self._recent_drop_ts = None
+        else:
+            if movement_velocity >= 0.15:
+                self._walking_outside_sec += step_dt
+                if self._walking_outside_sec >= self.config.bed_walk_clear_sec:
+                    self._recent_drop_ts = None
+            else:
+                self._walking_outside_sec = 0.0
+
+        if (
+            self._recent_drop_ts is not None
+            and (timestamp_sec - self._recent_drop_ts) > self.config.bed_fall_latch_sec
+            and self._stillness_sec < self.config.bed_fall_stillness_sec
+        ):
+            self._recent_drop_ts = None
+
+        # Track thrashing / agitation durations
+        if movement_velocity > self.config.agitation_velocity_threshold:
+            self._agitation_sec += step_dt
+        elif movement_velocity < 0.55:
+            self._agitation_sec = 0.0
+
+        if velocity_z_score > self.config.thrashing_z_threshold:
+            self._high_z_sec += step_dt
+        elif velocity_z_score <= 2.0:
+            self._high_z_sec = 0.0
+
+        # Track nose-to-shoulder gap for SILENT_SLUMP
+        head_neck_gap = my - nose.y
+        self._gap_window.append((timestamp_sec, head_neck_gap))
+        while self._gap_window and self._gap_window[0][0] < (timestamp_sec - 1.5):
+            self._gap_window.popleft()
+
+        if (
+            in_bed_zone
+            and head_neck_gap > 0.05
+            and movement_velocity >= 0.04
+            and not self._slump_latched_in_bed
+        ):
+            if self._baseline_head_neck_gap is None:
+                self._baseline_head_neck_gap = head_neck_gap
+            else:
+                self._baseline_head_neck_gap = (
+                    0.85 * self._baseline_head_neck_gap + 0.15 * head_neck_gap
+                )
+
+        max_recent_gap = max(item[1] for item in self._gap_window)
+        if in_bed_zone:
+            gap_collapsed_recent = (max_recent_gap - head_neck_gap) > self.config.slump_drop_threshold
+            gap_collapsed_baseline = (
+                self._baseline_head_neck_gap is not None
+                and (self._baseline_head_neck_gap - head_neck_gap) > self.config.slump_drop_threshold
+                and head_neck_gap < self._baseline_head_neck_gap * 0.65
+            )
+            if (
+                gap_collapsed_recent
+                or gap_collapsed_baseline
+                or vertical_drop > self.config.slump_vertical_drop_threshold
+            ):
+                self._slump_latched_in_bed = True
+            elif movement_velocity >= self.config.stillness_reset_vel and (
+                self._baseline_head_neck_gap is None
+                or head_neck_gap >= self._baseline_head_neck_gap * 0.8
+            ):
+                self._slump_latched_in_bed = False
+        else:
+            self._slump_latched_in_bed = False
+
+        # Rule 4: Posture & Event Classification
+        posture_anomaly, anomaly_type = self._classify_state(
+            smoothed=smoothed,
+            midpoint=(mx, my),
+            shoulder_width=shoulder_width,
+            movement_velocity=movement_velocity,
+            vertical_drop=vertical_drop,
+            in_bed_zone=in_bed_zone,
+        )
+
+        # Duration of active anomaly/posture state
+        if anomaly_type == "NORMAL" and posture_anomaly == "NORMAL":
+            self._active_event_key = None
+            self._event_start_ts = None
+            duration_sec = 0.0
+        else:
+            event_key = f"{anomaly_type}:{posture_anomaly}"
+            if self._active_event_key != event_key or self._event_start_ts is None:
+                self._active_event_key = event_key
+                self._event_start_ts = timestamp_sec
+            duration_sec = round(max(0.0, timestamp_sec - self._event_start_ts), 1)
+
+        return TelemetryFrame(
+            timestamp=_iso_utc(timestamp_sec),
+            status="OK",
+            detection_mode=detection_mode,
+            camera_mode=self.config.camera_mode,
+            movement_velocity=movement_velocity,
+            velocity_z_score=round(velocity_z_score, 3),
+            posture_anomaly=posture_anomaly,
+            anomaly_type=anomaly_type,
+            grimace_score=grimace_value,
+            vertical_drop=vertical_drop,
+            in_bed_zone=in_bed_zone,
+            stillness_sec=round(self._stillness_sec, 1),
+            duration_sec=duration_sec,
+            audio_pitch_hz=int(audio_pitch_hz),
+            avg_visibility=round(avg_vis, 3),
+            shoulder_midpoint=(round(mx, 4), round(my, 4)),
+            shoulder_width=round(shoulder_width, 4),
+            rolling_mean=round(rolling_mean, 4),
+            rolling_std=round(rolling_std, 4),
+            bed_id=bed_id,
+        )
+
+    def _compute_avg_visibility(self, landmarks: dict[int, LandmarkPoint]) -> float:
+        if not landmarks:
+            return 0.0
+        total = sum(
+            landmarks[idx].visibility if idx in landmarks else 0.0 for idx in UPPER_BODY_INDICES
+        )
+        return total / len(UPPER_BODY_INDICES)
+
+    def _handle_signal_lost(
+        self,
+        *,
+        timestamp_sec: float,
+        dt: float,
+        avg_vis: float,
+        audio_pitch_hz: int,
+        bed_id: str | None,
+    ) -> TelemetryFrame:
+        # Clear smoothing buffers so re-acquired pose does not compute bogus velocity spikes
+        for buf in self._smooth_buffers.values():
+            buf.clear()
+        self._prev_midpoint = None
+        self._last_valid_ts = None
+
+        # Irfan Extra #1: if pose lost inside bed box, keep stillness_sec counting
+        if self._last_in_bed_zone:
+            self._stillness_sec += dt
+        else:
+            self._stillness_sec = 0.0
+
+        self._active_event_key = None
+        self._event_start_ts = None
+
+        mode = self._last_detection_mode
+        grimace = 0.0 if mode == "FACIAL" else None
+
+        return TelemetryFrame(
+            timestamp=_iso_utc(timestamp_sec),
+            status="SIGNAL_LOST",
+            detection_mode=mode,
+            camera_mode=self.config.camera_mode,
+            movement_velocity=0.0,
+            velocity_z_score=0.0,
+            posture_anomaly="NORMAL",
+            anomaly_type="NORMAL",
+            grimace_score=grimace,
+            vertical_drop=0.0,
+            in_bed_zone=self._last_in_bed_zone,
+            stillness_sec=round(self._stillness_sec, 1),
+            duration_sec=0.0,
+            audio_pitch_hz=int(audio_pitch_hz),
+            avg_visibility=round(avg_vis, 3),
+            shoulder_midpoint=None,
+            shoulder_width=0.0,
+            rolling_mean=0.0,
+            rolling_std=0.0,
+            bed_id=bed_id,
+        )
+
+    def _select_detection_mode(
+        self, landmarks: dict[int, LandmarkPoint], shoulder_width: float
+    ) -> str:
+        if self.config.custom_landmark_mode:
+            return "CUSTOM_LANDMARK"
+
+        left_hip = landmarks.get(LEFT_HIP)
+        right_hip = landmarks.get(RIGHT_HIP)
+        hips_missing_or_occluded = (
+            left_hip is None
+            or right_hip is None
+            or (left_hip.visibility < 0.50 and right_hip.visibility < 0.50)
+        )
+        if hips_missing_or_occluded:
+            return "CUSTOM_LANDMARK"
+
+        if shoulder_width >= self.config.facial_shoulder_threshold:
+            return "FACIAL"
+        return "FULL_BODY"
+
+    def _compute_z_score(self, current_vel: float) -> tuple[float, float, float]:
+        n = len(self._velocity_window)
+        if n < 2:
+            return current_vel, 0.0, 0.0
+        values = [item[1] for item in self._velocity_window]
+        mu = sum(values) / n
+        variance = sum((v - mu) ** 2 for v in values) / n
+        sigma = math.sqrt(variance)
+        z = (current_vel - mu) / (sigma + 1e-5)
+        return mu, sigma, z
+
+    def _is_restricted_guarding(
+        self,
+        smoothed: dict[int, LandmarkPoint],
+        midpoint: tuple[float, float],
+        shoulder_width: float,
+        movement_velocity: float,
+    ) -> bool:
+        if movement_velocity >= self.config.guarding_max_velocity:
+            return False
+
+        # Compute torso center from shoulders M and hips (fallback below M if hips occluded)
+        lh = smoothed.get(LEFT_HIP)
+        rh = smoothed.get(RIGHT_HIP)
+        if lh and rh and lh.visibility >= 0.45 and rh.visibility >= 0.45:
+            hx = (lh.x + rh.x) * 0.5
+            hy = (lh.y + rh.y) * 0.5
+        else:
+            hx = midpoint[0]
+            hy = midpoint[1] + max(0.18, shoulder_width * 1.1)
+        torso_cx = (midpoint[0] + hx) * 0.5
+        torso_cy = (midpoint[1] + hy) * 0.5
+        ref_width = max(shoulder_width, 0.08)
+
+        angles: list[float] = []
+        wrist_ratios: list[float] = []
+
+        for s_idx, e_idx, w_idx in (
+            (LEFT_SHOULDER, LEFT_ELBOW, LEFT_WRIST),
+            (RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST),
+        ):
+            s = smoothed.get(s_idx)
+            e = smoothed.get(e_idx)
+            w = smoothed.get(w_idx)
+            if s and e and w and e.visibility >= 0.55 and w.visibility >= 0.55:
+                angles.append(_angle_degrees(s, e, w))
+                wrist_ratios.append(math.hypot(w.x - torso_cx, w.y - torso_cy) / ref_width)
+
+        if not angles:
+            return False
+
+        min_angle = min(angles)
+        both_bent = len(angles) == 2 and max(angles) < self.config.guarding_both_elbow_deg
+        tight_elbow = min_angle < self.config.guarding_elbow_deg or both_bent
+        avg_wrist_ratio = sum(wrist_ratios) / len(wrist_ratios)
+        return tight_elbow and avg_wrist_ratio < self.config.guarding_torso_ratio
+
+    def _classify_state(
+        self,
+        *,
+        smoothed: dict[int, LandmarkPoint],
+        midpoint: tuple[float, float],
+        shoulder_width: float,
+        movement_velocity: float,
+        vertical_drop: float,
+        in_bed_zone: bool,
+    ) -> tuple[str, str]:
+        # 1. BED_EXIT / BED_FALL
+        if not in_bed_zone and (
+            vertical_drop > self.config.bed_fall_drop_threshold or self._recent_drop_ts is not None
+        ):
+            if self._stillness_sec >= self.config.bed_fall_stillness_sec and self._recent_drop_ts is not None:
+                return "BED_EXIT", "BED_FALL"
+            return "BED_EXIT", "NORMAL"
+
+        # 2. THRASHING / AGITATION
+        if self._agitation_sec >= self.config.agitation_duration_sec:
+            return "THRASHING", "AGITATION"
+        if self._high_z_sec > self.config.thrashing_duration_sec:
+            anomaly = (
+                "AGITATION"
+                if movement_velocity > self.config.agitation_velocity_threshold
+                else "NORMAL"
+            )
+            return "THRASHING", anomaly
+
+        # 3. SLUMP / SILENT_SLUMP
+        if in_bed_zone and self._stillness_sec >= self.config.slump_stillness_sec:
+            if self._slump_latched_in_bed or self.config.stillness_in_bed_triggers_slump:
+                return "SLUMP", "SILENT_SLUMP"
+        if in_bed_zone and self._slump_latched_in_bed and self._stillness_sec >= 2.0:
+            return "SLUMP", "NORMAL"
+
+        # 4. RESTRICTED_GUARDING
+        if self._is_restricted_guarding(smoothed, midpoint, shoulder_width, movement_velocity):
+            return "RESTRICTED_GUARDING", "NORMAL"
+
+        # 5. NORMAL
+        return "NORMAL", "NORMAL"
