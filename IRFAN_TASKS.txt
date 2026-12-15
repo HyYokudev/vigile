@@ -1,0 +1,116 @@
+IRFAN: SENSING TASKS  (Vigile, Unscripted 2026, Track 03)
+==========================================================
+You build the sensing script: a Python program that watches the webcam, works out
+what the patient's body is doing, and sends readings to the pipeline. Everything
+after that (alert levels, Stimulus Check, Gemini, voice, siren, dashboard) is done.
+
+Work only in the  edge/  folder, on branch  feat/edge-vision  (spec section 5).
+Repo: https://github.com/HyYokudev/vigile
+Full message format: PIPELINE_CONTRACT.txt, section 1.
+
+
+FILES TO CREATE
+---------------
+  edge/edge_monitor.py     opens the webcam, runs the pose model, draws the bed box,
+                           sends readings to the pipeline
+  edge/anomaly_engine.py   turns body points into numbers + event labels
+  edge/requirements.txt    mediapipe, opencv-python, websockets, numpy
+
+
+STEP 1: TRACK THE BODY
+----------------------
+- MediaPipe Pose Landmarker LITE. Download pose_landmarker_lite.task into edge/models/
+  BEFORE the event (no Wi-Fi needed on stage).
+- Use only 3 points: nose (0), left shoulder (11), right shoulder (12).
+- M = midpoint of the two shoulders. All movement is measured on M.
+- Check the laptop does at least 10 frames per second. Lower resolution if it doesn't.
+
+
+STEP 2: COMPUTE THESE NUMBERS (every frame)
+--------------------------------------------
+  movement_velocity  how far M moved since the last frame / time, scaled to 0.0-1.0
+  vertical_drop      how far M moved DOWN in the last 1.0 s, as a fraction of frame height
+  in_bed_zone        true if M is inside the bed box (set the box with the mouse or keys)
+  stillness_sec      seconds in a row with movement_velocity < 0.03;
+                     reset to 0 when movement_velocity >= 0.08
+  duration_sec       how long the current anomaly has lasted (0 when NORMAL)
+  grimace_score      0 for CCTV (no face detail). Webcam mode: your face estimate, 0.0-1.0
+  audio_pitch_hz     0 for CCTV (no mic). Webcam mode: voice pitch in Hz, 0 when silent
+  camera_mode        "cctv_vision_only" or "webcam_with_mic"
+
+
+STEP 3: LABEL EVENTS  (anomaly_type, thresholds from the spec)
+--------------------------------------------------------------
+  BED_FALL      vertical_drop > 0.25  AND  in_bed_zone == false  AND  stillness_sec >= 5
+  SILENT_SLUMP  sudden drop of the nose towards the shoulders,
+                then stillness_sec >= 10, inside the bed box
+  AGITATION     movement_velocity > 0.75 for duration_sec >= 8
+  NORMAL        everything else
+
+  Do NOT detect UNRESPONSIVE. The pipeline does that with the Stimulus Check.
+  Getting out of bed normally (walking afterwards) must stay NORMAL: that is
+  why BED_FALL needs stillness after the drop.
+
+
+STEP 4: SEND READINGS, 2-5 TIMES A SECOND
+------------------------------------------
+Connect:  ws://localhost:8000/ws/telemetry?role=sensor&bedId=BED-04
+Send one JSON object per reading, for example:
+
+  {
+    "timestamp": "2026-12-15T06:30:00Z",
+    "camera_mode": "cctv_vision_only",
+    "grimace_score": 0.0,
+    "movement_velocity": 0.88,
+    "audio_pitch_hz": 0,
+    "duration_sec": 12,
+    "vertical_drop": 0.42,
+    "in_bed_zone": false,
+    "stillness_sec": 8,
+    "anomaly_type": "BED_FALL"
+  }
+
+The first 4 fields are required. If something is wrong you get back
+{"type":"error","error":"..."}. Print those while testing.
+Reconnect automatically if the socket drops (retry every 2 s).
+
+
+STEP 5: STIMULUS CHECK
+----------------------
+Sometimes you will RECEIVE:
+  {"command":"START_STIMULUS_CHECK","bed_id":"BED-04","window_sec":8,...}
+Just KEEP SENDING readings. The pipeline plays the voice prompt, runs the
+8-second timer and decides from movement_velocity (>= 0.08 means the patient
+responded). You need no timer and no audio code. Ignore any other message type.
+
+
+EXTRAS (only after steps 1-5 work, in this order)
+-------------------------------------------------
+1. Pose lost inside the bed box (blanket, lying flat): keep sending readings,
+   with movement_velocity 0 and stillness_sec counting. Never go silent.
+2. --record file.jsonl  saves every reading; --replay file.jsonl  sends them
+   again at the same speed. Record the 3 demo scenes so the demo survives bad
+   stage lighting.
+3. Skeleton-only window: dots and lines on black, no real video (privacy pitch).
+4. On-screen: fps, ms per frame, current label. Judges like seeing it live.
+
+
+HOW TO TEST
+-----------
+1. In the repo:  npm run dev        (starts the pipeline, ports 3000 and 8000)
+2. Run your script.
+3. Fall off a bed or chair in front of the webcam: a CRITICAL alert appears and
+   the laptop plays a siren (LOCAL_SIREN=off in .env mutes it while coding).
+4. Lie still in the bed box for 10 s: you hear "can you hear me?". Move your hand
+   and it logs LOW. Stay still for 8 s and it goes CRITICAL.
+5. See every decision:  http://localhost:3000/api/pipeline/state
+
+
+DONE MEANS
+----------
+[ ] 10+ fps on the demo laptop
+[ ] fall out of the bed box  -> BED_FALL -> CRITICAL
+[ ] getting out of bed and walking away -> no alert
+[ ] slump and stay still in bed -> SILENT_SLUMP -> Stimulus Check runs
+[ ] thrashing for 8+ s -> AGITATION -> HIGH
+[ ] socket drops and comes back without restarting the script
