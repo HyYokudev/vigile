@@ -52,6 +52,21 @@ ADAPTIVE THRESHOLDS (browser webcam + mic)  -  npx tsx src/services/adaptiveSim.
   moan / soft moan / scream caught       95-97%  95-97%     95-97%
   The previous version learned real movement and pain as "normal" within seconds.
 
+  HELD-OUT test (7 scenarios written AFTER tuning, 5 seeds each:
+  npx tsx src/services/adaptiveSim.ts --heldout)
+                                          new    adaptation OFF
+  3-min sustained agitation caught       100%      100%    (68% before the fix below)
+  grimace in a very noisy room: caught    99%      100%
+                       false alerts        0%       59%
+  sunlight drift / exposure flicker /
+  door slam: false alerts                  0%      2-5%
+  patient already moving at camera start  98% caught (alerts in the first 3 s are real)
+  bursty restlessness                     60% of readings (same as OFF: readings
+                                          between bursts are calm; every burst alerts)
+  Fix found by the held-out test: auto-relearn after 2 min now requires motion spread
+  evenly across the picture (fan/flicker). A patient moving in one area is never
+  auto-relearned, however long; a nurse can click the badge to relearn the room.
+
 WHAT THE BENCH FOUND AND FIXED (before -> after, normal conditions)
 -------------------------------------------------------------------
   Thrashing never detected (timer reset at every arm turnaround)      0 -> 96/96

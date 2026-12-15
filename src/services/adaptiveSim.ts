@@ -17,6 +17,10 @@ import type { TriageTier } from '../types/telemetry';
 
 export interface SimFrame {
   motion: number; // raw frame-difference motion (0..1) before any adaptation
+  /** Part of `motion` that is room-wide (fan, flicker, exposure, camera noise): spread
+   *  evenly over the 12 strips. The rest is the patient, concentrated in 4 strips.
+   *  Default: only normal camera noise (<= 0.07) is room-wide. */
+  room?: number;
   edge: number; // raw facial edge energy
   flux: number; // facial ROI contraction flux
   audio: { rms: number; periodic: boolean; pitchHz: number };
@@ -92,10 +96,13 @@ export function runSimScenario(sc: SimScenario, seed = 1, adaptive = true, mic =
 
   for (let t = 0; t <= sc.seconds; t += tick) {
     const f = sc.frame(t, rnd);
-    proc.processVision(
-      { movementVelocity: Math.min(1, Math.max(0, f.motion)), rawEdgeEnergy: f.edge, roiFlux: f.flux },
-      t
+    const motion = Math.min(1, Math.max(0, f.motion));
+    const room = Math.min(motion, f.room ?? 0.07);
+    const patient = Math.max(0, motion - room);
+    const motionBands = Array.from({ length: 12 }, (_, i) =>
+      Math.max(0, room * (1 + gauss(rnd) * 0.1) + (i >= 4 && i < 8 ? patient * 3 : 0))
     );
+    proc.processVision({ movementVelocity: motion, rawEdgeEnergy: f.edge, roiFlux: f.flux, motionBands }, t);
     if (mic) {
       const pitch = detectPitchAutocorrelation(audioBuffer(f.audio, rnd), SAMPLE_RATE, {
         noiseFloorRms: proc.thresholds().audioRmsFloor,
@@ -146,7 +153,10 @@ export const SIM_SCENARIOS: SimScenario[] = [
     name: 'noisy room (fan/flicker), still',
     seconds: 120,
     settleSec: 15,
-    frame: (_t, r) => ({ motion: 0.2 + gauss(r) * 0.05, edge: restFace(r), flux: restFlux(r), audio: QUIET(r) }),
+    frame: (_t, r) => {
+      const room = 0.2 + gauss(r) * 0.05;
+      return { motion: room, room, edge: restFace(r), flux: restFlux(r), audio: QUIET(r) };
+    },
   },
   {
     name: 'noisy room + real restlessness',
@@ -154,6 +164,7 @@ export const SIM_SCENARIOS: SimScenario[] = [
     settleSec: 15,
     alertWindow: [60, 90],
     frame: (t, r) => ({
+      room: 0.2,
       motion: 0.2 + gauss(r) * 0.05 + (t >= 60 && t <= 90 ? 0.35 + gauss(r) * 0.08 : 0),
       edge: restFace(r),
       flux: restFlux(r),
@@ -175,7 +186,10 @@ export const SIM_SCENARIOS: SimScenario[] = [
     name: 'very noisy room (fan+flicker), still',
     seconds: 150,
     settleSec: 15,
-    frame: (_t, r) => ({ motion: 0.3 + gauss(r) * 0.06, edge: restFace(r), flux: restFlux(r), audio: QUIET(r) }),
+    frame: (_t, r) => {
+      const room = 0.3 + gauss(r) * 0.06;
+      return { motion: room, room, edge: restFace(r), flux: restFlux(r), audio: QUIET(r) };
+    },
   },
   {
     name: 'very noisy room + real restlessness',
@@ -183,6 +197,7 @@ export const SIM_SCENARIOS: SimScenario[] = [
     settleSec: 15,
     alertWindow: [80, 110],
     frame: (t, r) => ({
+      room: 0.3,
       motion: 0.3 + gauss(r) * 0.06 + (t >= 80 && t <= 110 ? 0.4 + gauss(r) * 0.1 : 0),
       edge: restFace(r),
       flux: restFlux(r),
@@ -194,6 +209,7 @@ export const SIM_SCENARIOS: SimScenario[] = [
     seconds: 300,
     settleSec: 200, // after the 2-min relearn it must be quiet again
     frame: (t, r) => ({
+      room: t < 40 ? 0.07 : 0.36, // ceiling fan: the whole picture flickers
       motion: (t < 40 ? 0.05 : 0.32) + gauss(r) * 0.04,
       edge: restFace(r),
       flux: restFlux(r),
@@ -253,6 +269,91 @@ export const SIM_SCENARIOS: SimScenario[] = [
   },
 ];
 
+/**
+ * HELD-OUT scenarios: written after the v3 tuning and never used to tune it.
+ * `npx tsx src/services/adaptiveSim.ts --heldout`
+ */
+export const HELDOUT_SCENARIOS: SimScenario[] = [
+  {
+    name: 'bursty restlessness (2-4 s bursts)',
+    seconds: 120,
+    alertWindow: [30, 90],
+    frame: (t, r) => {
+      // bursts of movement with short rests, like a patient in pain shifting around
+      const phase = (t - 30) % 5;
+      const moving = t >= 30 && t <= 90 && phase < 3.2;
+      return { motion: (moving ? 0.5 : 0.05) + gauss(r) * 0.04, edge: restFace(r), flux: restFlux(r), audio: QUIET(r) };
+    },
+  },
+  {
+    name: '3-min sustained agitation',
+    seconds: 260,
+    alertWindow: [40, 220],
+    frame: (t, r) => ({
+      motion: t >= 40 && t <= 220 ? 0.42 + gauss(r) * 0.08 : 0.05 + gauss(r) * 0.015,
+      edge: restFace(r),
+      flux: restFlux(r),
+      audio: QUIET(r),
+    }),
+  },
+  {
+    name: 'already moving when camera starts',
+    seconds: 120,
+    alertWindow: [60, 80],
+    frame: (t, r) => ({
+      motion: (t < 15 || (t >= 60 && t <= 80) ? 0.42 : 0.05) + gauss(r) * 0.04,
+      edge: restFace(r),
+      flux: restFlux(r),
+      audio: QUIET(r),
+    }),
+  },
+  {
+    name: 'door slam (one loud bang)',
+    seconds: 60,
+    settleSec: 5,
+    frame: (t, r) => ({
+      motion: 0.05 + gauss(r) * 0.015,
+      edge: restFace(r),
+      flux: restFlux(r),
+      audio: t >= 30 && t <= 30.3 ? { rms: 0.35, periodic: false, pitchHz: 0 } : QUIET(r),
+    }),
+  },
+  {
+    name: 'auto-exposure flicker spikes',
+    seconds: 120,
+    settleSec: 5,
+    frame: (t, r) => ({
+      motion: (t % 5 < 0.25 ? 0.55 : 0.07) + gauss(r) * 0.02, // brief whole-frame jumps
+      room: 1,
+      edge: restFace(r),
+      flux: restFlux(r),
+      audio: QUIET(r),
+    }),
+  },
+  {
+    name: 'sunlight drift (noise 0.05 -> 0.28)',
+    seconds: 360,
+    settleSec: 5,
+    frame: (t, r) => ({
+      motion: 0.05 + 0.23 * Math.min(1, t / 300) + gauss(r) * 0.04,
+      room: 1,
+      edge: restFace(r),
+      flux: restFlux(r),
+      audio: QUIET(r),
+    }),
+  },
+  {
+    name: 'grimace in a very noisy room',
+    seconds: 130,
+    settleSec: 15,
+    alertWindow: [66, 130],
+    frame: (t, r) => {
+      const k = t < 60 ? 0 : Math.min(1, (t - 60) / 20);
+      return { motion: 0.3 + gauss(r) * 0.06, room: 1, edge: 20 + 14 * k + gauss(r) * 0.6, flux: restFlux(r) + 4 * k, audio: QUIET(r) };
+    },
+  },
+];
+
 function fmt(n: number | null, pct = true): string {
   if (n === null) return '   -';
   return pct ? `${Math.round(n * 100)}%`.padStart(4) : `${n.toFixed(1)}s`.padStart(6);
@@ -260,8 +361,11 @@ function fmt(n: number | null, pct = true): string {
 
 if (process.argv[1] && /adaptiveSim\.ts$/.test(process.argv[1])) {
   console.log(`${'scenario'.padEnd(40)} false-alerts  caught   first-alert`);
-  for (const sc of SIM_SCENARIOS) {
-    const runs = [1, 2, 3].map((s) => runSimScenario(sc, s, process.env.ADAPTIVE !== 'off'));
+  const heldout = process.argv.includes('--heldout');
+  const seeds = heldout ? [1, 2, 3, 4, 5] : [1, 2, 3];
+  for (const sc of heldout ? HELDOUT_SCENARIOS : SIM_SCENARIOS) {
+    const usesMic = /moan|scream|slam|humming|TV/i.test(sc.name);
+    const runs = seeds.map((s) => runSimScenario(sc, s, process.env.ADAPTIVE !== 'off', usesMic));
     const avg = (xs: (number | null)[]) => {
       const v = xs.filter((x): x is number => x !== null);
       return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null;

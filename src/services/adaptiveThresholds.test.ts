@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { SIM_SCENARIOS, runSimScenario } from './adaptiveSim';
+import { HELDOUT_SCENARIOS, SIM_SCENARIOS, runSimScenario } from './adaptiveSim';
+import { AdaptiveBaselineTracker } from './mediaTelemetryService';
 
 function scenario(name: string) {
-  const sc = SIM_SCENARIOS.find((s) => s.name === name);
+  const sc = [...SIM_SCENARIOS, ...HELDOUT_SCENARIOS].find((s) => s.name === name);
   assert.ok(sc, `missing scenario ${name}`);
   return sc!;
 }
@@ -41,4 +42,23 @@ test('adaptive: a soft moan in a humming room still gets through the mic gate', 
   const r = runSimScenario(scenario('soft moan in a humming room'), 1, true, true);
   assert.ok((r.sensitivity ?? 0) >= 0.85, `moan caught ${r.sensitivity}`);
   assert.ok(r.falseAlertRate <= 0.02);
+});
+
+test('adaptive: 3 minutes of agitation is never auto-relearned as "room noise"', () => {
+  const r = runSimScenario(scenario('3-min sustained agitation'), 1, true, false);
+  assert.ok((r.sensitivity ?? 0) >= 0.95, `agitation caught ${r.sensitivity}`);
+});
+
+test('adaptive: auto-relearn needs motion spread across the picture, not one patient', () => {
+  const localized = Array.from({ length: 12 }, (_, i) => (i >= 4 && i < 8 ? 1.2 : 0.07));
+  const roomWide = Array.from({ length: 12 }, () => 0.4);
+  const run = (bands: number[], level: number) => {
+    const tr = new AdaptiveBaselineTracker();
+    let t = 0;
+    for (; t < 10; t += 0.11) tr.updateVision(0.05, 20, 0.1, t, false, Array(12).fill(0.05));
+    for (; t < 160; t += 0.11) tr.updateVision(level, 20, 0.1, t, true, bands);
+    return tr.getThresholds().ambientMotionFloor;
+  };
+  assert.ok(run(localized, 0.42) < 0.1, 'a patient moving for 150 s must not become the room level');
+  assert.ok(run(roomWide, 0.4) > 0.3, 'a room-wide change lasting >2 min is relearned');
 });

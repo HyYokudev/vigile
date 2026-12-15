@@ -57,8 +57,23 @@ const QUIET_ROOM_MOTION = 0.06;
 const MOTION_WINDOW_SEC = 90;
 const AUDIO_WINDOW_SEC = 60;
 const WARMUP_SEC = 3;
-/** If every sample has been rejected this long, the room itself changed (fan on): relearn. */
+/**
+ * If every sample has been rejected this long AND the motion was spread evenly across
+ * the picture (a room-wide change: fan/flicker/exposure), the room changed: relearn.
+ * Motion concentrated in part of the picture is a person moving: never auto-relearned,
+ * however long it lasts (a nurse can still click "relearn room").
+ */
 const RELEARN_AFTER_SEC = 120;
+/** Spread of motion across the 12 strips (std/mean) below this = room-wide motion. */
+const ROOM_WIDE_MAX_CV = 0.35;
+
+function bandSpread(bands: number[] | undefined): number | null {
+  if (!bands || bands.length < 4) return null;
+  const mean = bands.reduce((a, b) => a + b, 0) / bands.length;
+  if (mean < 0.01) return null;
+  const sd = Math.sqrt(bands.reduce((a, b) => a + (b - mean) ** 2, 0) / bands.length);
+  return sd / mean;
+}
 const FACE_TAU_SEC = 60;
 const FACE_DRIFT_MIN = 0.85;
 const FACE_DRIFT_MAX = 1.2;
@@ -87,6 +102,9 @@ export class AdaptiveBaselineTracker {
 
   private motion: { t: number; v: number }[] = [];
   private lastMotionAccepted: number | null = null;
+  /** Spread of rejected (non-calm) motion since the last accepted sample. */
+  private rejectedSpreadSum = 0;
+  private rejectedSpreadN = 0;
   /** Learn everything (even during alerts) until this time: warm-up or a relearn. */
   private learnAllUntil: number | null = null;
   private motionLevelCache = { at: -Infinity, level: 0, spread: 0 };
@@ -136,14 +154,19 @@ export class AdaptiveBaselineTracker {
     rawEdgeEnergy: number,
     grimaceScore: number,
     nowSec?: number,
-    episodeActive = false
+    episodeActive = false,
+    motionBands?: number[]
   ): void {
     const t = this.tick(nowSec);
     this.sampleCount++;
     if (!this.enabled || !Number.isFinite(rawMotionVelocity) || rawMotionVelocity < 0) return;
 
     if (this.learnAllUntil === null) this.learnAllUntil = t + WARMUP_SEC; // first warm-up
-    const stuck = this.lastMotionAccepted !== null && t - this.lastMotionAccepted > RELEARN_AFTER_SEC;
+    const spreadNow = bandSpread(motionBands);
+    const roomWide =
+      this.rejectedSpreadN > 0 && this.rejectedSpreadSum / this.rejectedSpreadN < ROOM_WIDE_MAX_CV;
+    const stuck =
+      this.lastMotionAccepted !== null && t - this.lastMotionAccepted > RELEARN_AFTER_SEC && roomWide;
     if (stuck) {
       // The room changed (fan/lighting) and has stayed changed for 2 min: start over.
       this.motion = [];
@@ -156,10 +179,16 @@ export class AdaptiveBaselineTracker {
     if ((calmFrame && !episodeActive) || learningRoom) {
       this.motion.push({ t, v: rawMotionVelocity });
       this.lastMotionAccepted = t;
+      this.rejectedSpreadSum = 0;
+      this.rejectedSpreadN = 0;
       while (this.motion.length && this.motion[0].t < t - MOTION_WINDOW_SEC) this.motion.shift();
       this.motionLevelCache.at = Math.min(this.motionLevelCache.at, t - 0.5);
-    } else if (this.lastMotionAccepted === null) {
-      this.lastMotionAccepted = t;
+    } else {
+      if (this.lastMotionAccepted === null) this.lastMotionAccepted = t;
+      if (spreadNow !== null) {
+        this.rejectedSpreadSum += spreadNow;
+        this.rejectedSpreadN++;
+      }
     }
 
     // Resting face: initialise on the first visible face, then drift slowly, capped.
@@ -224,6 +253,8 @@ export class AdaptiveBaselineTracker {
     this.audio = [];
     this.lastMotionAccepted = null;
     this.learnAllUntil = null;
+    this.rejectedSpreadSum = 0;
+    this.rejectedSpreadN = 0;
     this.motionLevelCache = { at: -Infinity, level: 0, spread: 0 };
     this.startedAt = this.clock;
   }
@@ -288,7 +319,7 @@ export class LiveSignalProcessor {
 
   /** One camera frame: raw motion, facial edge energy and ROI flux. Returns the grimace used. */
   processVision(
-    v: { movementVelocity: number; rawEdgeEnergy: number; roiFlux: number },
+    v: { movementVelocity: number; rawEdgeEnergy: number; roiFlux: number; motionBands?: number[] },
     nowSec?: number
   ): number {
     const grimace = grimaceFromEdge(v.rawEdgeEnergy, v.roiFlux, this.tracker.faceReference() ?? this.baselineEdge);
@@ -299,7 +330,7 @@ export class LiveSignalProcessor {
       this.calibrated = true;
     }
     // Nothing is learned while an alert episode is running.
-    this.tracker.updateVision(v.movementVelocity, v.rawEdgeEnergy, grimace, nowSec, this.sustained > 0);
+    this.tracker.updateVision(v.movementVelocity, v.rawEdgeEnergy, grimace, nowSec, this.sustained > 0, v.motionBands);
     const adapted = this.tracker.adjustMovement(v.movementVelocity);
     this.smoothedMovement = this.smoothedMovement * 0.55 + adapted * 0.45;
     this.smoothedGrimace = this.smoothedGrimace * 0.65 + grimace * 0.35;
