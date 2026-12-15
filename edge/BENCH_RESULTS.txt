@@ -1,0 +1,52 @@
+VIGILE ANOMALY ENGINE - SCENARIO BENCH RESULTS  (15 Dec 2026)
+=============================================================
+Run it yourself:   edge\.venv\Scripts\python edge\bench_scenarios.py
+Harsh version:     edge\.venv\Scripts\python edge\bench_scenarios.py --stress
+
+IMPORTANT: these are SIMULATED pose streams (no real camera, no real patients).
+They test the engine's logic against camera jitter, dropped frames, near/far
+cameras, side/front camera angles and 10/15/30 fps. Real-world accuracy still
+has to be measured with real people in front of a real camera.
+
+NORMAL CONDITIONS  (96 runs per scenario: 4 distances x 2 angles x 3 frame rates
+x 2 jitter levels x 2 seeds, 3% dropped frames)
+---------------------------------------------------------------------------------
+Must stay quiet            false alarms
+  sleep 60 s still           0 / 96
+  roll over in bed           0 / 96
+  sit up and eat             0 / 96
+  sit on chair by bed        0 / 96
+  walk over, drop in chair   0 / 96
+  lie back down to sleep     0 / 96
+  4 s restless burst         0 / 96
+
+Must alarm                 detected   false   time to alert
+  get up and walk away       96 / 96    0     early warning before standing
+    (BED_EXIT_ATTEMPT)
+  roll off bed (BED_FALL)    96 / 96    0     6.3 s after landing
+  roll off, out of view      96 / 96    0     5.2 s
+  stand then collapse        96 / 96    0     6.3 s
+  silent slump               96 / 96    0     10.7 s  (spec: 10 s stillness)
+  slump, answers with hand   96 / 96    0     hand wave seen as a response
+  thrashing 15 s (AGITATION) 96 / 96    0     9.4 s   (spec: 8 s)
+  sit at bed edge            96 / 96    0     ~1 s
+
+TOTAL: 1,440 runs, 0 misses, 0 false alarms.
+
+STRESS  (3x jitter, up to 10% of body size per landmark, and 10% dropped frames)
+---------------------------------------------------------------------------------
+  Still 0 false alarms in every scenario: with a bad signal it stays quiet.
+  Thrashing, bed-exit warning, fall out of view: 48 / 48.
+  Falls in view: 24 / 48.  Silent slump: 36 / 48.  Slump + hand answer: 20 / 48.
+
+WHAT THE BENCH FOUND AND FIXED (before -> after, normal conditions)
+-------------------------------------------------------------------
+  Thrashing never detected (timer reset at every arm turnaround)      0 -> 96/96
+  Jitter faked movement, so falls/slumps never got their stillness    ~25% -> 100%
+  One dropped frame at 30 fps reset motion history                    fixed
+  Side cameras: overlapping shoulders magnified jitter 3x             fixed (torso length)
+  Sitting on a chair counted as a fall                                12 -> 0 false alarms
+  Lying back down counted as a slump                                  6 -> 0 false alarms
+  A dropped frame turned "sitting on a chair" into a fall             fixed
+  "Move your hand" answer not seen (engine watched shoulders only)    fixed
+  Pipeline re-ran the check again and again after a patient answered  fixed (60 s quiet)
