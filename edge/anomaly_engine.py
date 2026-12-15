@@ -161,6 +161,14 @@ class EngineConfig:
     agitation_active_level: float = 0.55
     # Hands/head: short window, because a wave back and forth cancels out over 1 s
     limb_window_sec: float = 0.35
+    # Adaptive baselines (from main, a96fb87): learn the patient's resting face so a
+    # naturally tense face isn't scored as a grimace. The room-noise floor is learned and
+    # REPORTED only: stillness/agitation thresholds stay fixed, because the time-window
+    # motion measure already rejects jitter and a learned floor would also absorb real
+    # small movements (e.g. a hand answering the Stimulus Check).
+    adaptive_thresholds: bool = True
+    adaptive_motion_alpha: float = 0.05
+    adaptive_facial_alpha: float = 0.05
 
 
 @dataclass
@@ -192,6 +200,7 @@ class TelemetryFrame:
     breathing_detected: bool | None = None
     event_confidence: float | None = None
     torso_angle_deg: float | None = None
+    adaptive_motion_floor: float = 0.0
 
     def _extras(self) -> dict[str, Any]:
         extra: dict[str, Any] = {}
@@ -385,7 +394,10 @@ class VisionAnomalyEngine:
         self._limb_ema: dict[int, tuple[float, float]] = {}
         self._limb_hist: dict[int, deque[tuple[float, float, float]]] = {}
         self._limb_vel: float = 0.0
+        self._limb_raw_hist: deque[tuple[float, float]] = deque()  # (t, limb speed)
         self._gap_ema: float | None = None
+        self._ambient_vel_ema: float | None = None
+        self._avg_facial_grimace: float | None = None
         self._shoulder_width: float = 0.0
         self._torso_len: float | None = None
         self._last_walk_outside_ts: float | None = None  # walking upright outside the bed
@@ -449,6 +461,7 @@ class VisionAnomalyEngine:
             self._ema_still = None
             self._limb_ema.clear()
             self._limb_hist.clear()
+            self._limb_raw_hist.clear()
             self._gap_ema = None
             self._respiration.reset()
 
@@ -489,11 +502,18 @@ class VisionAnomalyEngine:
         detection_mode = self._select_detection_mode(smoothed, shoulder_width)
         self._last_detection_mode = detection_mode
         if detection_mode == "FACIAL":
-            grimace_value = (
-                round(_clamp(float(facial_grimace), 0.0, 1.0), 3)
-                if facial_grimace is not None
-                else 0.0
-            )
+            raw_grimace = _clamp(float(facial_grimace), 0.0, 1.0) if facial_grimace is not None else 0.0
+            if self.config.adaptive_thresholds and facial_grimace is not None:
+                if raw_grimace < 0.35 and self._agitation_sec == 0.0 and self._high_z_sec == 0.0:
+                    if self._avg_facial_grimace is None:
+                        self._avg_facial_grimace = raw_grimace
+                    else:
+                        fa = self.config.adaptive_facial_alpha
+                        self._avg_facial_grimace = (1.0 - fa) * self._avg_facial_grimace + fa * raw_grimace
+                excess_face = max(0.0, (self._avg_facial_grimace or 0.0) - 0.12)
+                grimace_value = round(_clamp(raw_grimace - excess_face * 0.7, 0.0, 1.0), 3)
+            else:
+                grimace_value = round(raw_grimace, 3)
         else:
             grimace_value = None
 
@@ -535,6 +555,10 @@ class VisionAnomalyEngine:
             self._speed_hist.popleft()
         activity = sum(v for _, v in self._speed_hist) / len(self._speed_hist)
         movement_velocity = round(_clamp(activity, 0.0, 1.0), 3)
+        if self.config.adaptive_thresholds and movement_velocity < 0.25 and self._agitation_sec == 0.0:
+            ma = self.config.adaptive_motion_alpha
+            prev_amb = self._ambient_vel_ema if self._ambient_vel_ema is not None else movement_velocity
+            self._ambient_vel_ema = (1.0 - ma) * prev_amb + ma * movement_velocity
 
         # Net displacement over ~0.5 s: jitter averages out, real movement doesn't.
         self._m_hist.append((timestamp_sec, smx, smy))
@@ -775,6 +799,7 @@ class VisionAnomalyEngine:
             breathing_detected=breath.breathing_detected,
             event_confidence=self._event_confidence(anomaly_type, posture_anomaly, breath),
             torso_angle_deg=None if self._torso_angle is None else round(self._torso_angle, 1),
+            adaptive_motion_floor=round(min(0.18, self._ambient_vel_ema or 0.0), 4),
         )
 
     # ------------------------------------------------------------------ v2 helpers
@@ -805,7 +830,13 @@ class VisionAnomalyEngine:
             span = ts - t0
             if span >= self.config.limb_window_sec * 0.6:
                 best = max(best, math.hypot(cur[0] - x0, cur[1] - y0) / span * k * 0.6)
-        return _clamp(best, 0.0, 1.0)
+        # Must be sustained ~0.2 s: real hand movements are, single-frame jitter spikes aren't.
+        self._limb_raw_hist.append((ts, best))
+        while len(self._limb_raw_hist) > 1 and self._limb_raw_hist[0][0] < ts - 0.2:
+            self._limb_raw_hist.popleft()
+        if self.config.smoothing_window <= 1:
+            return _clamp(best, 0.0, 1.0)
+        return _clamp(min(v for _, v in self._limb_raw_hist), 0.0, 1.0)
 
     def _scale_factor(self) -> float:
         """How much to scale frame-unit motion to the reference body size."""

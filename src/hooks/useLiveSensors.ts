@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AdaptiveBaselineTracker,
+  type AdaptiveThresholds,
   computeFrameMotionAndGrimace,
   detectPitchAutocorrelation,
   extractGrayscale,
@@ -23,6 +25,7 @@ export interface LiveSensorsState {
   waveform: number[];
   micRms: number;
   isCalibrated: boolean;
+  adaptiveThresholds: AdaptiveThresholds;
   privacyBlur: boolean;
   togglePrivacyBlur: () => void;
   startCamera: () => Promise<void>;
@@ -78,6 +81,13 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
   const prevGrayRef = useRef<Uint8Array | null>(null);
   const baselineEdgeRef = useRef<number | null>(null);
   const latestRawEdgeRef = useRef<number>(0);
+  const trackerRef = useRef<AdaptiveBaselineTracker | null>(null);
+  if (!trackerRef.current) {
+    trackerRef.current = new AdaptiveBaselineTracker();
+  }
+  const [adaptiveThresholds, setAdaptiveThresholds] = useState<AdaptiveThresholds>(() =>
+    trackerRef.current!.getThresholds()
+  );
 
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
@@ -101,6 +111,10 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
     }
     prevGrayRef.current = null;
     baselineEdgeRef.current = null;
+    if (!micStreamRef.current && trackerRef.current) {
+      trackerRef.current.reset();
+      setAdaptiveThresholds(trackerRef.current.getThresholds());
+    }
     setIsCalibrated(false);
     setVideoStream(null);
     setCameraActive(false);
@@ -182,7 +196,7 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
-          noiseSuppression: false,
+          noiseSuppression: true,
           autoGainControl: false,
         },
         video: false,
@@ -226,11 +240,19 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
     stopCamera();
     stopMic();
     sustainedDurationRef.current = 0;
+    if (trackerRef.current) {
+      trackerRef.current.reset();
+      setAdaptiveThresholds(trackerRef.current.getThresholds());
+    }
   }, [stopCamera, stopMic]);
 
   const calibrateNeutralFace = useCallback(() => {
     if (latestRawEdgeRef.current > 2) {
       baselineEdgeRef.current = latestRawEdgeRef.current;
+      if (trackerRef.current) {
+        trackerRef.current.resetFacialBaseline(latestRawEdgeRef.current);
+        setAdaptiveThresholds(trackerRef.current.getThresholds());
+      }
       smoothedGrimaceRef.current = 0.1;
       sustainedDurationRef.current = 0;
       setIsCalibrated(true);
@@ -251,6 +273,8 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
       const dtSec = Math.min(1, Math.max(0.05, (now - lastTick) / 1000));
       lastTick = now;
 
+      const tracker = trackerRef.current!;
+
       // 1. Process camera frame for facial grimace & optical motion velocity
       if (cameraActive && hiddenVideoRef.current && canvasRef.current) {
         const video = hiddenVideoRef.current;
@@ -260,25 +284,34 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
             ctx.drawImage(video, 0, 0, PROCESS_WIDTH, PROCESS_HEIGHT);
             const imgData = ctx.getImageData(0, 0, PROCESS_WIDTH, PROCESS_HEIGHT);
             const gray = extractGrayscale(imgData.data, PROCESS_WIDTH * PROCESS_HEIGHT);
+            const currentThresholds = tracker.getThresholds();
             const vision = computeFrameMotionAndGrimace(
               prevGrayRef.current,
               gray,
               PROCESS_WIDTH,
               PROCESS_HEIGHT,
-              baselineEdgeRef.current
+              currentThresholds.avgFacialEdgeEnergy ?? baselineEdgeRef.current
             );
             prevGrayRef.current = gray;
             latestRawEdgeRef.current = vision.rawEdgeEnergy;
 
-            // Auto-capture initial neutral baseline after 2 warm-up frames
+            // Auto-capture initial neutral baseline after warm-up frames
             if (baselineEdgeRef.current === null && vision.rawEdgeEnergy > 3) {
               baselineEdgeRef.current = vision.rawEdgeEnergy;
+              tracker.resetFacialBaseline(vision.rawEdgeEnergy);
               setIsCalibrated(true);
             }
 
+            tracker.updateVision(
+              vision.movementVelocity,
+              vision.rawEdgeEnergy,
+              vision.grimaceScore
+            );
+            const adaptedMovement = tracker.adjustMovement(vision.movementVelocity);
+
             // Smooth readings via exponential moving average to avoid jitter
             smoothedMovementRef.current =
-              smoothedMovementRef.current * 0.55 + vision.movementVelocity * 0.45;
+              smoothedMovementRef.current * 0.55 + adaptedMovement * 0.45;
             smoothedGrimaceRef.current =
               smoothedGrimaceRef.current * 0.65 + vision.grimaceScore * 0.35;
             setMotionBands(vision.motionBands);
@@ -289,10 +322,13 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
       // 2. Process microphone buffer for waveform & fundamental pitch (Hz)
       if (micActive && analyserRef.current && audioBufferRef.current && audioCtxRef.current) {
         analyserRef.current.getFloatTimeDomainData(audioBufferRef.current);
+        const currentThresholds = tracker.getThresholds();
         const audioMetrics = detectPitchAutocorrelation(
           audioBufferRef.current,
-          audioCtxRef.current.sampleRate
+          audioCtxRef.current.sampleRate,
+          { noiseFloorRms: currentThresholds.audioRmsFloor }
         );
+        tracker.updateAudio(audioMetrics.rms, audioMetrics.isVocalizing);
 
         setMicRms(audioMetrics.rms);
 
@@ -321,6 +357,8 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
         const grimace = cameraActive ? Number(smoothedGrimaceRef.current.toFixed(2)) : 0.11;
         const movement = cameraActive ? Number(smoothedMovementRef.current.toFixed(2)) : 0.07;
         const pitch = micActive ? Math.round(smoothedPitchRef.current) : 108;
+        const liveThresholds = tracker.getThresholds();
+        setAdaptiveThresholds(liveThresholds);
 
         sustainedDurationRef.current = updateSustainedDuration(
           sustainedDurationRef.current,
@@ -329,7 +367,8 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
             movement_velocity: movement,
             audio_pitch_hz: pitch,
           },
-          emitDt
+          emitDt,
+          liveThresholds
         );
 
         onLivePayloadRef.current({
@@ -366,6 +405,7 @@ export function useLiveSensors({ onLivePayload }: UseLiveSensorsOptions): LiveSe
     waveform,
     micRms,
     isCalibrated,
+    adaptiveThresholds,
     privacyBlur,
     togglePrivacyBlur,
     startCamera,

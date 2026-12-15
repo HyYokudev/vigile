@@ -328,6 +328,28 @@ class VisionAnomalyEngineTests(unittest.TestCase):
         self.assertEqual(res.anomaly_type, "AGITATION")
         self.assertGreaterEqual(res.duration_sec, 10.0)  # pipeline CRITICAL needs >= 10 s
 
+    def test_adaptive_thresholds_tolerate_ambient_jitter_and_resting_grimace(self) -> None:
+        engine = VisionAnomalyEngine(
+            BedBox(0.10, 0.10, 0.90, 0.90),
+            config=EngineConfig(smoothing_window=1, adaptive_thresholds=True),
+        )
+        t = 100.0
+        res = None
+        # Simulate mild room/camera jitter (~0.06 movement velocity) and elevated resting grimace (0.25)
+        for i in range(30):
+            dx = 0.012 if i % 2 == 0 else -0.012
+            res = engine.process(
+                make_pose(mx=0.50 + dx, my=0.45, shoulder_width=0.35),
+                t,
+                facial_grimace=0.25,
+            )
+            t += 0.5
+        assert res is not None
+        self.assertGreater(res.adaptive_motion_floor, 0.02)  # time-averaged motion reads jitter lower
+        self.assertGreaterEqual(res.stillness_sec, 3.0)
+        assert res.grimace_score is not None
+        self.assertLess(res.grimace_score, 0.25)
+
 
 class MediaPipeAndWebSocketIntegrationTests(unittest.TestCase):
     def test_mediapipe_pose_landmarker_loads_and_runs_above_10fps(self) -> None:

@@ -19,6 +19,7 @@ import {
   Wifi,
 } from 'lucide-react';
 import {
+  AdaptiveBaselineTracker,
   computeFrameMotionAndGrimace,
   detectPitchAutocorrelation,
   extractGrayscale,
@@ -121,6 +122,10 @@ export function MobileCameraNode({
   const prevGrayRef = useRef<Uint8Array | null>(null);
   const baselineEdgeRef = useRef<number | null>(null);
   const latestRawEdgeRef = useRef<number>(0);
+  const trackerRef = useRef<AdaptiveBaselineTracker | null>(null);
+  if (!trackerRef.current) {
+    trackerRef.current = new AdaptiveBaselineTracker();
+  }
 
   const smoothedGrimaceRef = useRef(0.1);
   const smoothedMovementRef = useRef(0.06);
@@ -199,6 +204,7 @@ export function MobileCameraNode({
     }
     prevGrayRef.current = null;
     baselineEdgeRef.current = null;
+    trackerRef.current?.reset();
     sustainedDurationRef.current = 0;
     setIsCalibrated(false);
     setStreaming(false);
@@ -243,7 +249,7 @@ export function MobileCameraNode({
       const aStream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
-          noiseSuppression: false,
+          noiseSuppression: true,
           autoGainControl: false,
         },
         video: false,
@@ -348,6 +354,7 @@ export function MobileCameraNode({
   const handleCalibrate = useCallback(() => {
     if (latestRawEdgeRef.current > 2) {
       baselineEdgeRef.current = latestRawEdgeRef.current;
+      trackerRef.current?.resetFacialBaseline(latestRawEdgeRef.current);
       smoothedGrimaceRef.current = 0.1;
       sustainedDurationRef.current = 0;
       setIsCalibrated(true);
@@ -465,6 +472,8 @@ export function MobileCameraNode({
       const now = performance.now();
       const video = videoRef.current;
 
+      const tracker = trackerRef.current!;
+
       // 1. CV motion & grimace extraction on 96x72 grayscale
       if (video && video.readyState >= 2 && processCanvasRef.current) {
         const pCtx = processCanvasRef.current.getContext('2d', { willReadFrequently: true });
@@ -472,23 +481,28 @@ export function MobileCameraNode({
           pCtx.drawImage(video, 0, 0, PROCESS_WIDTH, PROCESS_HEIGHT);
           const imgData = pCtx.getImageData(0, 0, PROCESS_WIDTH, PROCESS_HEIGHT);
           const gray = extractGrayscale(imgData.data, PROCESS_WIDTH * PROCESS_HEIGHT);
+          const currentThresholds = tracker.getThresholds();
           const vision = computeFrameMotionAndGrimace(
             prevGrayRef.current,
             gray,
             PROCESS_WIDTH,
             PROCESS_HEIGHT,
-            baselineEdgeRef.current
+            currentThresholds.avgFacialEdgeEnergy ?? baselineEdgeRef.current
           );
           prevGrayRef.current = gray;
           latestRawEdgeRef.current = vision.rawEdgeEnergy;
 
           if (baselineEdgeRef.current === null && vision.rawEdgeEnergy > 3) {
             baselineEdgeRef.current = vision.rawEdgeEnergy;
+            tracker.resetFacialBaseline(vision.rawEdgeEnergy);
             setIsCalibrated(true);
           }
 
+          tracker.updateVision(vision.movementVelocity, vision.rawEdgeEnergy, vision.grimaceScore);
+          const adaptedMovement = tracker.adjustMovement(vision.movementVelocity);
+
           smoothedMovementRef.current =
-            smoothedMovementRef.current * 0.55 + vision.movementVelocity * 0.45;
+            smoothedMovementRef.current * 0.55 + adaptedMovement * 0.45;
           smoothedGrimaceRef.current =
             smoothedGrimaceRef.current * 0.65 + vision.grimaceScore * 0.35;
           latestMotionBandsRef.current = vision.motionBands;
@@ -535,10 +549,13 @@ export function MobileCameraNode({
       // 3. Process microphone buffer
       if (micEnabledRef.current && analyserRef.current && audioBufferRef.current && audioCtxRef.current) {
         analyserRef.current.getFloatTimeDomainData(audioBufferRef.current);
+        const audioThresholds = tracker.getThresholds();
         const audioMetrics = detectPitchAutocorrelation(
           audioBufferRef.current,
-          audioCtxRef.current.sampleRate
+          audioCtxRef.current.sampleRate,
+          { noiseFloorRms: audioThresholds.audioRmsFloor }
         );
+        tracker.updateAudio(audioMetrics.rms, audioMetrics.isVocalizing);
         latestMicRmsRef.current = audioMetrics.rms;
 
         const buf = audioBufferRef.current;
@@ -568,6 +585,7 @@ export function MobileCameraNode({
         const grimace = Number(smoothedGrimaceRef.current.toFixed(2));
         const movement = Number(smoothedMovementRef.current.toFixed(2));
         const pitch = micEnabledRef.current ? Math.round(smoothedPitchRef.current) : 105;
+        const liveThresholds = tracker.getThresholds();
 
         sustainedDurationRef.current = updateSustainedDuration(
           sustainedDurationRef.current,
@@ -576,7 +594,8 @@ export function MobileCameraNode({
             movement_velocity: movement,
             audio_pitch_hz: pitch,
           },
-          dtSec
+          dtSec,
+          liveThresholds
         );
 
         const payload: EdgeSignalPayload = {
@@ -586,7 +605,7 @@ export function MobileCameraNode({
           duration_sec: sustainedDurationRef.current,
         };
 
-        const classification = classifyEdgeSignal(payload);
+        const classification = classifyEdgeSignal(payload, liveThresholds);
         setLiveSignal(payload);
         setLiveTier(classification.tier);
         setLiveDiscomfort(classification.discomfortIndex);

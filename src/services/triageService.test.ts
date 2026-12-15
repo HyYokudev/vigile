@@ -331,3 +331,27 @@ test('browser mode proxies via /api/adaption/classify and caches unconfigured fa
     }
   }
 });
+
+test('classifyEdgeSignal honors custom adaptive thresholds while preserving static defaults', () => {
+  const borderline = {
+    grimace_score: 0.38,
+    movement_velocity: 0.33,
+    audio_pitch_hz: 120,
+    duration_sec: 4,
+  };
+
+  // Static default thresholds classify borderline values as MEDIUM
+  const defaultRes = classifyEdgeSignal(borderline);
+  assert.equal(defaultRes.tier, 'MEDIUM');
+
+  // Adapted thresholds raised for noisy/expressive patient keep borderline in LOW
+  const adaptedRes = classifyEdgeSignal(borderline, {
+    mediumGrimaceScore: 0.45,
+    highGrimaceScore: 0.78,
+    mediumMovementVelocity: 0.42,
+    highMovementVelocity: 0.65,
+    criticalMovementVelocity: 0.9,
+  });
+  assert.equal(adaptedRes.tier, 'LOW');
+  assert.deepEqual(adaptedRes.triggeredSignals, []);
+});
